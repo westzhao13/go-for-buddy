@@ -1,0 +1,360 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use goforbuddy_core::session::session_id_for_body;
+use goforbuddy_proxy::server::{router, ProxyConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Clone, Debug, Default)]
+struct Recorded {
+    method: Option<String>,
+    path: Option<String>,
+    headers: HashMap<String, String>,
+    body: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct UpstreamState {
+    last: Arc<Mutex<Recorded>>,
+}
+
+impl UpstreamState {
+    fn record(&self, method: &Method, uri: &axum::http::Uri, headers: &HeaderMap, body: Vec<u8>) {
+        let mut map = HashMap::new();
+        for (name, value) in headers {
+            if let Ok(value) = value.to_str() {
+                map.insert(name.as_str().to_string(), value.to_string());
+            }
+        }
+        *self.last.lock().unwrap() = Recorded {
+            method: Some(method.to_string()),
+            path: Some(
+                uri.path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_default(),
+            ),
+            headers: map,
+            body: Some(body),
+        };
+    }
+
+    fn take(&self) -> Recorded {
+        let mut guard = self.last.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+async fn spawn_upstream() -> (SocketAddr, UpstreamState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = UpstreamState::default();
+    let models_state = state.clone();
+    let chat_state = state.clone();
+
+    let app = Router::new()
+        .route(
+            "/inference/go/openai/v1/models",
+            get(move |request: Request<Body>| async move {
+                let (parts, body) = request.into_parts();
+                let query = parts.uri.query().map(str::to_string);
+                models_state.record(
+                    &parts.method,
+                    &parts.uri,
+                    &parts.headers,
+                    axum::body::to_bytes(body, 1024 * 1024)
+                        .await
+                        .unwrap_or_default()
+                        .to_vec(),
+                );
+                if query.map(|q| q.contains("fail=1")).unwrap_or(false) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({"error":{"message":"bad key","type":"upstream_error"}})),
+                    )
+                        .into_response();
+                }
+                (StatusCode::OK, axum::Json(serde_json::json!([{"id":"model-a"}]))).into_response()
+            }),
+        )
+        .route(
+            "/inference/go/openai/v1/chat/completions",
+            post(move |request: Request<Body>| async move {
+                let (parts, request_body) = request.into_parts();
+                let body = axum::body::to_bytes(request_body, 32 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                chat_state.record(&parts.method, &parts.uri, &parts.headers, body.to_vec());
+
+                let streaming = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("stream")?.as_bool())
+                    .unwrap_or(false);
+                if streaming {
+                    let stream = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(bytes::Bytes::from("data: one\n\n")),
+                        Ok(bytes::Bytes::from("data: two\n\n")),
+                    ]);
+                    let mut response = Response::new(Body::from_stream(stream));
+                    *response.status_mut() = StatusCode::OK;
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    response
+                } else {
+                    (
+                        StatusCode::CREATED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, state)
+}
+
+async fn spawn_proxy(upstream: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ProxyConfig {
+        port: address.port(),
+        upstream_base: format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        )
+        .parse()
+        .unwrap(),
+        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
+        inject_session_header: true,
+        timeout: Duration::from_secs(600),
+        api_key: "test-key-123".to_string(),
+    };
+    let app = router(config);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    address
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn health_is_local_for_root_and_health() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let client = client();
+
+    for path in ["/", "/health"] {
+        let response = client
+            .get(format!("http://127.0.0.1:{}{}", proxy.port(), path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.text().await.unwrap(),
+            r#"{"ok":true,"bridge":"opencode-go"}"#
+        );
+    }
+    assert!(
+        state.take().method.is_none(),
+        "health must never hit upstream"
+    );
+}
+
+#[tokio::test]
+async fn models_forwarding_preserves_query_and_controlled_headers() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let client = client();
+
+    let response = client
+        .get(format!(
+            "http://127.0.0.1:{}/v1/models?limit=10",
+            proxy.port()
+        ))
+        .header("Accept", "application/json")
+        .header("Authorization", "Bearer client-fake")
+        .header("X-Client-Junk", "must-be-dropped")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let recorded = state.take();
+    assert_eq!(recorded.method.as_deref(), Some("GET"));
+    assert_eq!(
+        recorded.path.as_deref(),
+        Some("/inference/go/openai/v1/models?limit=10")
+    );
+    assert_eq!(
+        recorded.headers.get("authorization").map(String::as_str),
+        Some("Bearer test-key-123")
+    );
+    assert_eq!(
+        recorded.headers.get("user-agent").map(String::as_str),
+        Some("opencode-go-bridge/1.0 (WorkBuddy)")
+    );
+    assert_eq!(
+        recorded.headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        recorded.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert!(!recorded.headers.contains_key("x-client-junk"));
+    assert!(!recorded.headers.contains_key("x-opencode-session"));
+}
+
+#[tokio::test]
+async fn chat_forwarding_injects_golden_session_and_body_bytes() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let client = client();
+
+    let body = serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "hello"}
+        ],
+        "stream": false
+    });
+    let response = client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            proxy.port()
+        ))
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let recorded = state.take();
+    assert_eq!(recorded.method.as_deref(), Some("POST"));
+    assert_eq!(
+        recorded.path.as_deref(),
+        Some("/inference/go/openai/v1/chat/completions")
+    );
+    assert_eq!(
+        recorded
+            .headers
+            .get("x-opencode-session")
+            .map(String::as_str),
+        Some(session_id_for_body(&serde_json::to_vec(&body).unwrap()).as_str())
+    );
+    assert_eq!(
+        recorded.body.as_deref(),
+        Some(&serde_json::to_vec(&body).unwrap()[..])
+    );
+}
+
+#[tokio::test]
+async fn streaming_request_is_relayed_incrementally() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let client = client();
+
+    let body = serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "stream please"}],
+        "stream": true
+    });
+    let response = client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            proxy.port()
+        ))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let text = response.text().await.unwrap();
+    assert_eq!(text, "data: one\n\ndata: two\n\n");
+
+    let recorded = state.take();
+    assert!(recorded.headers.contains_key("x-opencode-session"));
+}
+
+#[tokio::test]
+async fn unknown_paths_get_bridge_error_json() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let response = client()
+        .get(format!("http://127.0.0.1:{}/v1/other", proxy.port()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let payload: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+}
+
+#[tokio::test]
+async fn upstream_authorization_failure_passes_through() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let response = client()
+        .get(format!(
+            "http://127.0.0.1:{}/v1/models?fail=1",
+            proxy.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let payload: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(payload["error"]["type"], "upstream_error");
+    assert!(
+        state.take().method.is_some(),
+        "failure must come from upstream"
+    );
+}
+
+#[tokio::test]
+async fn chunked_request_is_rejected_with_411() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        proxy.port()
+    );
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    stream.read_to_end(&mut buffer).await.unwrap();
+    let text = String::from_utf8_lossy(&buffer);
+
+    assert!(text.starts_with("HTTP/1.1 411"), "got: {text}");
+    assert!(text.contains("bridge_error"));
+}

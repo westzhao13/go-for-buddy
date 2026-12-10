@@ -1,0 +1,99 @@
+[
+  {
+    "id": "basic-2msgs",
+    "payload": {
+      "model": "deepseek-v4.1-flash",
+      "messages": [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "hello"}
+      ],
+      "temperature": 0.7
+    }
+  },
+  {
+    "id": "cjk-emoji",
+    "payload": {
+      "model": "glm-5.3",
+      "messages": [
+        {"role": "user", "content": "帮我把这段翻译成英文：你好，世界 🌏"},
+        {"role": "assistant", "content": "Sure thing — 也带上表情 😀🚀"}
+      ]
+    }
+  },
+  {
+    "id": "tools-schema",
+    "payload": {
+      "model": "gpt-6-luna",
+      "messages": [
+        {"role": "user", "content": "北京今天天气怎么样？"},
+        {"role": "assistant", "content": ""}
+      ],
+      "tools": [
+        {"type": "function", "function": {"name": "get_weather", "description": "查询天气", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+      ]
+    }
+  },
+  {
+    "id": "nested-types",
+    "payload": {
+      "model": "kimi-k3",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "看这里"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "{\"ok\": true, \"n\": 3, \"ratio\": 0.5, \"tags\": [\"a\", \"b\"], \"none\": null}"}
+      ]
+    }
+  },
+  {
+    "id": "escapes",
+    "payload": {
+      "model": "qwen4-max",
+      "messages": [
+        {"role": "user", "content": "引号\" 反斜杠\\ 换行\n 制表\t 回车\r 响铃\u0007"},
+        {"role": "assistant", "content": "路径 C:\\Users\\test\\a.txt 与 <tag> & ampersand"}
+      ]
+    }
+  },
+  {
+    "id": "one-message",
+    "payload": {
+      "model": "minimax-m4",
+      "messages": [{"role": "user", "content": "只此一条"}]
+    }
+  },
+  {
+    "id": "empty-messages",
+    "payload": {
+      "model": "claude-haiku-5-5",
+      "messages": []
+    }
+  },
+  {
+    "id": "no-model-field",
+    "payload": {
+      "messages": [{"role": "user", "content": "模型字段缺失时为 None"}]
+    }
+  },
+  {
+    "id": "key-order-shuffle",
+    "payload": {
+      "temperature": 1,
+      "model": "grok-4.7",
+      "messages": [
+        {"content": "先 content 后 role", "role": "user"},
+        {"role": "assistant", "content": "测试键排序", "name": "assistant_a"}
+      ],
+      "top_p": 0.95,
+      "stream": false
+    }
+  },
+  {
+    "id": "non-bmp",
+    "payload": {
+      "model": "hy4",
+      "messages": [
+        {"role": "user", "content": "𝄞 音乐符号与 𠮷 野字，外加 👨‍👩‍👧‍👦 家庭 emoji"},
+        {"role": "assistant", "content": "组合字符：é vs e\u0301"}
+      ]
+    }
+  }
+]

@@ -1,0 +1,205 @@
+{
+  "version": 1,
+  "description": "Golden session fixtures shared by the Swift app and the Rust core.",
+  "cases": [
+    {
+      "id": "basic-2msgs",
+      "payload": {
+        "model": "deepseek-v4.1-flash",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a helpful assistant."
+          },
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ],
+        "temperature": 0.7
+      },
+      "expected_session": "ses_68ef4b624362e39790fc9737",
+      "expected_seed_base64": "W3siY29udGVudCI6ICJZb3UgYXJlIGEgaGVscGZ1bCBhc3Npc3RhbnQuIiwgInJvbGUiOiAic3lzdGVtIn0sIHsiY29udGVudCI6ICJoZWxsbyIsICJyb2xlIjogInVzZXIifV1kZWVwc2Vlay12NC4xLWZsYXNo"
+    },
+    {
+      "id": "cjk-emoji",
+      "payload": {
+        "model": "glm-5.3",
+        "messages": [
+          {
+            "role": "user",
+            "content": "帮我把这段翻译成英文：你好，世界 🌏"
+          },
+          {
+            "role": "assistant",
+            "content": "Sure thing — 也带上表情 😀🚀"
+          }
+        ]
+      },
+      "expected_session": "ses_e6e210cdc82a757d0a75efcc",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLluK7miJHmiorov5nmrrXnv7vor5HmiJDoi7HmlofvvJrkvaDlpb3vvIzkuJbnlYwg8J+MjyIsICJyb2xlIjogInVzZXIifSwgeyJjb250ZW50IjogIlN1cmUgdGhpbmcg4oCUIOS5n+W4puS4iuihqOaDhSDwn5iA8J+agCIsICJyb2xlIjogImFzc2lzdGFudCJ9XWdsbS01LjM="
+    },
+    {
+      "id": "tools-schema",
+      "payload": {
+        "model": "gpt-6-luna",
+        "messages": [
+          {
+            "role": "user",
+            "content": "北京今天天气怎么样？"
+          },
+          {
+            "role": "assistant",
+            "content": ""
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "查询天气",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "expected_session": "ses_1cfbbcf0d70adce92d8e6df3",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLljJfkuqzku4rlpKnlpKnmsJTmgI7kuYjmoLfvvJ8iLCAicm9sZSI6ICJ1c2VyIn0sIHsiY29udGVudCI6ICIiLCAicm9sZSI6ICJhc3Npc3RhbnQifV1ncHQtNi1sdW5h"
+    },
+    {
+      "id": "nested-types",
+      "payload": {
+        "model": "kimi-k3",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "看这里"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.com/a.png"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "{\"ok\": true, \"n\": 3, \"ratio\": 0.5, \"tags\": [\"a\", \"b\"], \"none\": null}"
+          }
+        ]
+      },
+      "expected_session": "ses_aa01b75d52a9293efc2e063c",
+      "expected_seed_base64": "W3siY29udGVudCI6IFt7InRleHQiOiAi55yL6L+Z6YeMIiwgInR5cGUiOiAidGV4dCJ9LCB7ImltYWdlX3VybCI6IHsidXJsIjogImh0dHBzOi8vZXhhbXBsZS5jb20vYS5wbmcifSwgInR5cGUiOiAiaW1hZ2VfdXJsIn1dLCAicm9sZSI6ICJ1c2VyIn0sIHsiY29udGVudCI6ICJ7XCJva1wiOiB0cnVlLCBcIm5cIjogMywgXCJyYXRpb1wiOiAwLjUsIFwidGFnc1wiOiBbXCJhXCIsIFwiYlwiXSwgXCJub25lXCI6IG51bGx9IiwgInJvbGUiOiAidG9vbCIsICJ0b29sX2NhbGxfaWQiOiAiY2FsbF8xIn1da2ltaS1rMw=="
+    },
+    {
+      "id": "escapes",
+      "payload": {
+        "model": "qwen4-max",
+        "messages": [
+          {
+            "role": "user",
+            "content": "引号\" 反斜杠\\ 换行\n 制表\t 回车\r 响铃\u0007"
+          },
+          {
+            "role": "assistant",
+            "content": "路径 C:\\Users\\test\\a.txt 与 <tag> & ampersand"
+          }
+        ]
+      },
+      "expected_session": "ses_47ecb59937baac111a2d4ba4",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLlvJXlj7dcIiDlj43mlpzmnaBcXCDmjaLooYxcbiDliLbooahcdCDlm57ovaZcciDlk43pk4NcdTAwMDciLCAicm9sZSI6ICJ1c2VyIn0sIHsiY29udGVudCI6ICLot6/lvoQgQzpcXFVzZXJzXFx0ZXN0XFxhLnR4dCDkuI4gPHRhZz4gJiBhbXBlcnNhbmQiLCAicm9sZSI6ICJhc3Npc3RhbnQifV1xd2VuNC1tYXg="
+    },
+    {
+      "id": "one-message",
+      "payload": {
+        "model": "minimax-m4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "只此一条"
+          }
+        ]
+      },
+      "expected_session": "ses_701e0d1f79bb7858d3246a36",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLlj6rmraTkuIDmnaEiLCAicm9sZSI6ICJ1c2VyIn1dbWluaW1heC1tNA=="
+    },
+    {
+      "id": "empty-messages",
+      "payload": {
+        "model": "claude-haiku-5-5",
+        "messages": []
+      },
+      "expected_session": "ses_188fac4be0c7d298dcebfd0b",
+      "expected_seed_base64": "W11jbGF1ZGUtaGFpa3UtNS01"
+    },
+    {
+      "id": "no-model-field",
+      "payload": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "模型字段缺失时为 None"
+          }
+        ]
+      },
+      "expected_session": "ses_0948c2a758154796194cf038",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLmqKHlnovlrZfmrrXnvLrlpLHml7bkuLogTm9uZSIsICJyb2xlIjogInVzZXIifV1Ob25l"
+    },
+    {
+      "id": "key-order-shuffle",
+      "payload": {
+        "temperature": 1,
+        "model": "grok-4.7",
+        "messages": [
+          {
+            "content": "先 content 后 role",
+            "role": "user"
+          },
+          {
+            "role": "assistant",
+            "content": "测试键排序",
+            "name": "assistant_a"
+          }
+        ],
+        "top_p": 0.95,
+        "stream": false
+      },
+      "expected_session": "ses_173875a9ea896c9bc7814b9e",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLlhYggY29udGVudCDlkI4gcm9sZSIsICJyb2xlIjogInVzZXIifSwgeyJjb250ZW50IjogIua1i+ivlemUruaOkuW6jyIsICJuYW1lIjogImFzc2lzdGFudF9hIiwgInJvbGUiOiAiYXNzaXN0YW50In1dZ3Jvay00Ljc="
+    },
+    {
+      "id": "non-bmp",
+      "payload": {
+        "model": "hy4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "𝄞 音乐符号与 𠮷 野字，外加 👨‍👩‍👧‍👦 家庭 emoji"
+          },
+          {
+            "role": "assistant",
+            "content": "组合字符：é vs é"
+          }
+        ]
+      },
+      "expected_session": "ses_a874d7ae0006d51a0b78fcd7",
+      "expected_seed_base64": "W3siY29udGVudCI6ICLwnYSeIOmfs+S5kOespuWPt+S4jiDwoK63IOmHjuWtl++8jOWkluWKoCDwn5Go4oCN8J+RqeKAjfCfkafigI3wn5GmIOWutuW6rSBlbW9qaSIsICJyb2xlIjogInVzZXIifSwgeyJjb250ZW50IjogIue7hOWQiOWtl+espu+8msOpIHZzIGXMgSIsICJyb2xlIjogImFzc2lzdGFudCJ9XWh5NA=="
+    }
+  ]
+}

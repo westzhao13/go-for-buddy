@@ -1,0 +1,19 @@
+[package]
+name = "goforbuddy-proxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+goforbuddy-core = { path = "../core" }
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

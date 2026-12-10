@@ -1,0 +1,213 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use goforbuddy_core::session::session_id_for_body;
+use url::Url;
+
+use crate::headers::upstream_headers;
+use crate::router::{is_allowed, is_unsafe_path, normalized_path, HEALTH_BODY};
+use crate::stream::body_marks_stream;
+use crate::upstream::upstream_url;
+
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ProxyConfig {
+    pub port: u16,
+    pub upstream_base: Url,
+    pub user_agent: String,
+    pub inject_session_header: bool,
+    pub timeout: Duration,
+    pub api_key: String,
+}
+
+#[derive(Clone)]
+struct AppState {
+    config: ProxyConfig,
+    client: reqwest::Client,
+}
+
+pub fn router(config: ProxyConfig) -> Router {
+    let client = reqwest::Client::builder()
+        .timeout(config.timeout)
+        .build()
+        .expect("reqwest client must build");
+    let state = Arc::new(AppState { config, client });
+
+    Router::new()
+        .route("/", get(health))
+        .route("/health", get(health))
+        .route("/v1/models", get(forward_models))
+        .route("/v1/chat/completions", post(forward_chat))
+        .fallback(not_found)
+        .with_state(state)
+}
+
+async fn health() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        HEALTH_BODY,
+    )
+        .into_response()
+}
+
+async fn not_found(uri: Uri) -> Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        &format!("unknown path: {}", normalized_path(uri.path())),
+    )
+}
+
+async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let path = parts.uri.path();
+    if !is_allowed("GET", path) || is_unsafe_path(path) {
+        return not_found_from_path(path);
+    }
+    let accept = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+    let Some(url) = upstream_url(path, parts.uri.query(), &state.config.upstream_base) else {
+        return error_response(StatusCode::BAD_GATEWAY, "upstream url invalid");
+    };
+    let headers = upstream_headers(&state.config, accept);
+
+    match state.client.get(url).headers(headers).send().await {
+        Ok(upstream) => relay_response(upstream, false).await,
+        Err(error) => error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream connect failed: {error}"),
+        ),
+    }
+}
+
+async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    if !is_allowed("POST", path) || is_unsafe_path(path) {
+        return not_found_from_path(path);
+    }
+
+    let chunked = parts
+        .headers
+        .get(header::TRANSFER_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    if chunked {
+        return error_response(
+            StatusCode::LENGTH_REQUIRED,
+            "Transfer-Encoding: chunked is not supported; send Content-Length",
+        );
+    }
+
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("request body exceeds {} byte limit", MAX_BODY_BYTES),
+            )
+        }
+    };
+
+    let streaming = body_marks_stream(&body);
+    let accept = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+    let Some(url) = upstream_url(path, parts.uri.query(), &state.config.upstream_base) else {
+        return error_response(StatusCode::BAD_GATEWAY, "upstream url invalid");
+    };
+
+    let mut headers = upstream_headers(&state.config, accept);
+    if state.config.inject_session_header {
+        if let Ok(value) = HeaderValue::from_str(&session_id_for_body(&body)) {
+            headers.insert("x-opencode-session", value);
+        }
+    }
+
+    match state
+        .client
+        .post(url)
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(upstream) => relay_response(upstream, streaming).await,
+        Err(error) => error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream connect failed: {error}"),
+        ),
+    }
+}
+
+async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Response {
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let default_type = if streaming {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static(default_type));
+
+    if streaming {
+        let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+    } else {
+        match upstream.bytes().await {
+            Ok(payload) => {
+                let mut response = payload.into_response();
+                *response.status_mut() = status;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, content_type);
+                response
+            }
+            Err(error) => error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream read failed: {error}"),
+            ),
+        }
+    }
+}
+
+fn not_found_from_path(path: &str) -> Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        &format!("unknown path: {}", normalized_path(path)),
+    )
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    let payload = serde_json::json!({
+        "error": {"message": message, "type": "bridge_error"}
+    });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        payload.to_string(),
+    )
+        .into_response()
+}
