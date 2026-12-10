@@ -3,35 +3,27 @@ import Foundation
 
 enum StatusIconTests {
     static func run() {
-        testStatusIconUsesTemplateRendering()
-        testStatusIconUsesTransparentGlyph()
+        testStatusIconRestoresOriginalArtwork()
     }
 
-    private static func testStatusIconUsesTemplateRendering() {
+    private static func testStatusIconRestoresOriginalArtwork() {
         for healthy in [true, false] {
             guard let image = AppDelegate.makeStatusIcon(healthy: healthy) else {
                 Assert.failures.append("菜单栏图标应可生成（healthy=\(healthy)）")
                 continue
             }
-            Assert.eq(
+            Assert.isFalse(
                 image.isTemplate,
-                true,
-                "菜单栏图标应使用模板图（healthy=\(healthy)）"
+                "菜单栏图标应保留原始彩色设计（healthy=\(healthy)）"
             )
-        }
-    }
 
-    private static func testStatusIconUsesTransparentGlyph() {
-        for healthy in [true, false] {
-            guard let image = AppDelegate.makeStatusIcon(healthy: healthy),
-                  let coverage = alphaCoverage(of: image) else {
+            guard let coverage = alphaCoverage(of: image) else {
                 Assert.failures.append("菜单栏图标应可光栅化（healthy=\(healthy)）")
                 continue
             }
 
             let state = "healthy=\(healthy)"
-            Assert.isTrue(coverage > 0.02, "菜单栏图标应有可见字形（\(state)，覆盖率 \(coverage)）")
-            Assert.isTrue(coverage < 0.70, "菜单栏图标不应是整块不透明色块（\(state)，覆盖率 \(coverage)）")
+            Assert.isTrue(coverage > 0.70, "菜单栏图标应覆盖原始方形设计（\(state)，覆盖率 \(coverage)）")
         }
     }
 

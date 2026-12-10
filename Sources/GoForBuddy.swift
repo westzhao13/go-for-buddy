@@ -374,16 +374,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     static func makeStatusIcon(healthy: Bool) -> NSImage? {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        guard let symbol = NSImage(
-            systemSymbolName: "point.3.connected.trianglepath.dotted",
-            accessibilityDescription: "Go for Buddy"
-        )?.withSymbolConfiguration(configuration) else {
-            return nil
-        }
+        let source = Self.applicationIcon()
+            ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
-            symbol.draw(
+            source.draw(
                 in: rect,
                 from: .zero,
                 operation: .sourceOver,
@@ -394,9 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         image.accessibilityDescription = "Go for Buddy"
-        // Template rendering uses only the alpha channel; macOS tints the icon
-        // to match menu bar text color in light and dark mode.
-        image.isTemplate = true
+        image.isTemplate = false
         return image
     }
 
