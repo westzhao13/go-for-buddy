@@ -1,11 +1,10 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::any;
 use axum::Router;
 use goforbuddy_core::session::session_id_for_body;
 use url::Url;
@@ -14,6 +13,7 @@ use crate::headers::upstream_headers;
 use crate::router::{is_allowed, is_unsafe_path, normalized_path, HEALTH_BODY};
 use crate::stream::body_marks_stream;
 use crate::upstream::upstream_url;
+use tokio::net::TcpListener;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -25,6 +25,14 @@ pub struct ProxyConfig {
     pub inject_session_header: bool,
     pub timeout: Duration,
     pub api_key: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("端口 {port} 已被占用，代理未启动")]
+    PortInUse { port: u16 },
+    #[error("代理监听失败: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Clone)]
@@ -41,15 +49,34 @@ pub fn router(config: ProxyConfig) -> Router {
     let state = Arc::new(AppState { config, client });
 
     Router::new()
-        .route("/", get(health))
-        .route("/health", get(health))
-        .route("/v1/models", get(forward_models))
-        .route("/v1/chat/completions", post(forward_chat))
+        .route("/", any(health))
+        .route("/health", any(health))
+        .route("/v1/models", any(forward_models))
+        .route("/v1/chat/completions", any(forward_chat))
         .fallback(not_found)
         .with_state(state)
 }
 
-async fn health() -> Response {
+pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
+    let address = SocketAddr::from(([127, 0, 0, 1], config.port));
+    let listener = TcpListener::bind(address).await.map_err(|error| {
+        if error.kind() == ErrorKind::AddrInUse {
+            ServeError::PortInUse { port: config.port }
+        } else {
+            ServeError::Io(error)
+        }
+    })?;
+
+    axum::serve(listener, router(config))
+        .await
+        .map_err(ServeError::Io)
+}
+
+async fn health(method: Method, uri: Uri) -> Response {
+    if method != Method::GET {
+        return not_found(uri).await;
+    }
+
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -68,7 +95,7 @@ async fn not_found(uri: Uri) -> Response {
 async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let path = parts.uri.path();
-    if !is_allowed("GET", path) || is_unsafe_path(path) {
+    if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
         return not_found_from_path(path);
     }
     let accept = parts
@@ -92,7 +119,7 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
 async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
-    if !is_allowed("POST", path) || is_unsafe_path(path) {
+    if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
         return not_found_from_path(path);
     }
 

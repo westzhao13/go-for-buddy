@@ -21,13 +21,19 @@ impl ModelInfo {
 }
 
 pub fn parse_models(data: &[u8]) -> Vec<ModelInfo> {
-    let root: Value = match serde_json::from_slice(data) {
-        Ok(Value::Array(items)) => Value::Array(items),
+    let Ok(root) = serde_json::from_slice::<Value>(data) else {
+        return Vec::new();
+    };
+    let items = match &root {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(map) => map
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
         _ => return Vec::new(),
     };
-    root.as_array()
-        .map(|items| items.iter().filter_map(parse_model).collect())
-        .unwrap_or_default()
+    items.iter().filter_map(parse_model).collect()
 }
 
 fn parse_model(json: &Value) -> Option<ModelInfo> {

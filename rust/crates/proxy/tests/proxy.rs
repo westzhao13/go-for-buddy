@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use goforbuddy_core::session::session_id_for_body;
-use goforbuddy_proxy::server::{router, ProxyConfig};
+use goforbuddy_proxy::server::{bind_and_serve, router, ProxyConfig, ServeError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -81,7 +81,14 @@ async fn spawn_upstream() -> (SocketAddr, UpstreamState) {
                     )
                         .into_response();
                 }
-                (StatusCode::OK, axum::Json(serde_json::json!([{"id":"model-a"}]))).into_response()
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "model-a"}]
+                    })),
+                )
+                    .into_response()
             }),
         )
         .route(
@@ -199,6 +206,9 @@ async fn models_forwarding_preserves_query_and_controlled_headers() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(payload["object"], "list");
+    assert_eq!(payload["data"][0]["id"], "model-a");
     let recorded = state.take();
     assert_eq!(recorded.method.as_deref(), Some("GET"));
     assert_eq!(
@@ -223,6 +233,76 @@ async fn models_forwarding_preserves_query_and_controlled_headers() {
     );
     assert!(!recorded.headers.contains_key("x-client-junk"));
     assert!(!recorded.headers.contains_key("x-opencode-session"));
+}
+
+#[tokio::test]
+async fn known_paths_with_wrong_methods_get_bridge_error_json() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let client = client();
+    let cases = [
+        ("/", Method::POST),
+        ("/health", Method::POST),
+        ("/v1/models", Method::POST),
+        ("/v1/models", Method::HEAD),
+        ("/v1/chat/completions", Method::GET),
+    ];
+
+    for (path, method) in cases {
+        let response = client
+            .request(
+                method.clone(),
+                format!("http://127.0.0.1:{}{}", proxy.port(), path),
+            )
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "case: {method} {path}"
+        );
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        if method != Method::HEAD {
+            let payload: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(payload["error"]["type"], "bridge_error");
+        }
+    }
+    assert!(
+        state.take().method.is_none(),
+        "wrong methods must never hit upstream"
+    );
+}
+
+#[tokio::test]
+async fn port_in_use_returns_port_in_use_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ProxyConfig {
+        port: address.port(),
+        upstream_base: "https://opencode.ai/inference/go/openai/v1"
+            .parse()
+            .unwrap(),
+        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
+        inject_session_header: true,
+        timeout: Duration::from_secs(1),
+        api_key: "test-key-123".to_string(),
+    };
+
+    let error = bind_and_serve(config).await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        ServeError::PortInUse { port } if port == address.port()
+    ));
+    assert_eq!(
+        error.to_string(),
+        format!("端口 {} 已被占用，代理未启动", address.port())
+    );
 }
 
 #[tokio::test]
