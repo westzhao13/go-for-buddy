@@ -3,6 +3,7 @@ pub mod credentials;
 pub mod logging;
 pub mod models;
 pub mod paths;
+pub mod probe;
 pub mod provider;
 pub mod redact;
 pub mod session;

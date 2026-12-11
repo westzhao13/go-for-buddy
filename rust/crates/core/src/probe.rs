@@ -1,0 +1,431 @@
+//! Asynchronous model availability probes for the local proxy.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use reqwest::header::CONTENT_TYPE;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::{sync::Semaphore, task::JoinSet};
+use url::Url;
+
+use crate::{models::ModelInfo, provider::ProviderProfile, redact::Redactor};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DEFAULT_CONCURRENCY: usize = 6;
+pub const SUCCESS_TTL: i64 = 24 * 60 * 60;
+pub const FAILURE_TTL: i64 = 30 * 60;
+
+const MESSAGE_PREFIX_CHARS: usize = 160;
+
+pub type ProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    #[error("invalid probe base URL: {0}")]
+    InvalidBaseUrl(#[from] url::ParseError),
+    #[error("probe cache I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("probe cache JSON failed: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub status: Option<u16>,
+    pub available: bool,
+    pub tool_calls: Option<usize>,
+    pub latency: Option<f64>,
+    pub error: Option<String>,
+    pub ts: i64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeConfig {
+    endpoint: Url,
+    timeout: Duration,
+    concurrency: usize,
+}
+
+impl ProbeConfig {
+    pub fn for_proxy(port: u16) -> Self {
+        Self::from_base_url(format!("http://127.0.0.1:{port}/v1"))
+            .expect("loopback proxy URL must be valid")
+    }
+
+    pub fn from_base_url(base_url: impl AsRef<str>) -> Result<Self, ProbeError> {
+        let trimmed = base_url.as_ref().trim().trim_end_matches('/');
+        let base = Url::parse(trimmed)?;
+        if base.cannot_be_a_base() {
+            return Err(ProbeError::InvalidBaseUrl(
+                url::ParseError::RelativeUrlWithoutBase,
+            ));
+        }
+
+        let mut endpoint = base;
+        let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
+        endpoint.set_path(&path);
+        endpoint.set_query(None);
+        endpoint.set_fragment(None);
+
+        Ok(Self {
+            endpoint,
+            timeout: DEFAULT_TIMEOUT,
+            concurrency: DEFAULT_CONCURRENCY,
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
+        self
+    }
+
+    pub fn endpoint(&self) -> Url {
+        self.endpoint.clone()
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeClient {
+    config: ProbeConfig,
+    http: reqwest::Client,
+    redactor: Arc<Redactor>,
+}
+
+impl ProbeClient {
+    pub fn for_proxy(port: u16, redactor: Redactor) -> Self {
+        Self::from_config(ProbeConfig::for_proxy(port), redactor)
+    }
+
+    pub fn with_base_url(
+        base_url: impl AsRef<str>,
+        redactor: Redactor,
+    ) -> Result<Self, ProbeError> {
+        ProbeConfig::from_base_url(base_url).map(|config| Self::from_config(config, redactor))
+    }
+
+    pub fn from_config(config: ProbeConfig, redactor: Redactor) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::builder()
+                .build()
+                .expect("probe HTTP client must build"),
+            redactor: Arc::new(redactor),
+        }
+    }
+
+    pub fn config(&self) -> &ProbeConfig {
+        &self.config
+    }
+
+    pub async fn probe(&self, model: &ModelInfo, profile: &ProviderProfile) -> ProbeResult {
+        let started = Instant::now();
+        let body = json!({
+            "model": model.id,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 16,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "noop",
+                    "description": "noop",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }],
+            "tool_choice": "auto"
+        });
+
+        let response = self
+            .http
+            .post(self.config.endpoint())
+            .timeout(self.config.timeout)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await;
+
+        let (status, message, tool_calls) = match response {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let text = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|error| error.to_string());
+                if status == 200 {
+                    (Some(status), None, Some(tool_call_count(&text)))
+                } else {
+                    (Some(status), error_message(&text), None)
+                }
+            }
+            Err(error) => (None, Some(error.to_string()), None),
+        };
+
+        let available = status == Some(200);
+        let error = message
+            .as_deref()
+            .map(|message| self.redactor.redact(message));
+        let reason = translate_reason(status, message.as_deref(), model, profile, &self.redactor);
+        let latency = round_latency(started.elapsed());
+
+        ProbeResult {
+            status,
+            available,
+            tool_calls: available.then_some(tool_calls.unwrap_or(0)),
+            latency: Some(latency),
+            error: if available { None } else { error },
+            ts: Utc::now().timestamp(),
+            reason,
+        }
+    }
+
+    pub async fn probe_all(
+        &self,
+        models: &[ModelInfo],
+        profile: &ProviderProfile,
+        progress: Option<ProgressCallback>,
+    ) -> BTreeMap<String, ProbeResult> {
+        let mut selected = models
+            .iter()
+            .filter(|model| model.is_chat())
+            .collect::<Vec<_>>();
+        selected.sort_by(|left, right| left.id.cmp(&right.id));
+        let total = selected.len();
+        let permits = Arc::new(Semaphore::new(self.config.concurrency));
+        let mut tasks = JoinSet::new();
+
+        for model in selected {
+            let client = self.clone();
+            let profile = profile.clone();
+            let permits = Arc::clone(&permits);
+            let model = model.clone();
+            let model_id = model.id.clone();
+            tasks.spawn(async move {
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .expect("probe semaphore must remain open");
+                let result = client.probe(&model, &profile).await;
+                (model_id, result)
+            });
+        }
+
+        let mut results = BTreeMap::new();
+        let mut completed = 0;
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((model_id, result)) = joined {
+                results.insert(model_id, result);
+                completed += 1;
+                if let Some(progress) = progress.as_ref() {
+                    progress(completed, total);
+                }
+            }
+        }
+        results
+    }
+}
+
+pub fn translate_reason(
+    status: Option<u16>,
+    message: Option<&str>,
+    model: &ModelInfo,
+    profile: &ProviderProfile,
+    redactor: &Redactor,
+) -> Option<String> {
+    if status == Some(200) {
+        return None;
+    }
+
+    let text = redactor.redact(message.unwrap_or(""));
+    if text.contains("RegionError") || (status == Some(403) && model.limited_regions) {
+        return Some("地区限制：Console › Settings › Privacy › Regions 打开 Global".to_string());
+    }
+    if status == Some(400) && text.to_lowercase().contains("train") {
+        return Some(
+            "需授权训练数据端点：Console › Settings › Privacy 打开「Allow paid endpoints that train on request data」"
+                .to_string(),
+        );
+    }
+    if matches!(status, Some(401 | 403)) {
+        return Some(format!(
+            "鉴权失败：检查「{}」的 API Key 是否有效/有该模型权限",
+            profile.name
+        ));
+    }
+    if status == Some(404) {
+        return Some("模型不存在或未对该账号开放".to_string());
+    }
+    if let Some(status) = status {
+        return Some(format!("HTTP {status}：{}", prefix_chars(&text)));
+    }
+    if text.is_empty() {
+        Some("请求失败（无错误信息）".to_string())
+    } else {
+        Some(prefix_chars(&text))
+    }
+}
+
+#[derive(Debug)]
+pub struct ProbeCache {
+    path: PathBuf,
+    entries: BTreeMap<String, ProbeResult>,
+    redactor: Redactor,
+}
+
+impl ProbeCache {
+    pub fn load(path: impl Into<PathBuf>, redactor: Redactor) -> Self {
+        let path = path.into();
+        let mut entries = fs::read(&path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<BTreeMap<String, ProbeResult>>(&data).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for result in entries.values_mut() {
+            let sanitized = sanitize_result(result, &redactor);
+            if *result != sanitized {
+                *result = sanitized;
+                changed = true;
+            }
+        }
+
+        let cache = Self {
+            path,
+            entries,
+            redactor,
+        };
+        if changed {
+            let _ = cache.save();
+        }
+        cache
+    }
+
+    pub fn key_for(profile: &ProviderProfile, model_id: &str) -> String {
+        format!("{}|{}|{}", profile.id, profile.upstream_base_url, model_id)
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, ProbeResult> {
+        &self.entries
+    }
+
+    pub fn store(&mut self, profile: &ProviderProfile, model_id: &str, result: ProbeResult) {
+        self.entries.insert(
+            Self::key_for(profile, model_id),
+            sanitize_result(&result, &self.redactor),
+        );
+    }
+
+    pub fn reusable(
+        &self,
+        profile: &ProviderProfile,
+        model_id: &str,
+        now: i64,
+    ) -> Option<ProbeResult> {
+        let result = self.entries.get(&Self::key_for(profile, model_id))?;
+        let age = now.checked_sub(result.ts)?;
+        if age < 0 {
+            return None;
+        }
+        let ttl = if result.available {
+            SUCCESS_TTL
+        } else {
+            FAILURE_TTL
+        };
+        (age < ttl).then(|| result.clone())
+    }
+
+    pub fn save(&self) -> Result<(), ProbeError> {
+        let data = serde_json::to_vec_pretty(&self.entries)?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.path)?;
+        file.write_all(&data)?;
+        file.flush()?;
+        drop(file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+}
+
+fn tool_call_count(text: &str) -> usize {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("choices")?
+                .as_array()?
+                .first()?
+                .get("message")?
+                .get("tool_calls")?
+                .as_array()
+                .map(Vec::len)
+        })
+        .unwrap_or(0)
+}
+
+fn error_message(text: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(|error| {
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.get("type").and_then(Value::as_str))
+        })
+        .map(str::to_string)
+        .or_else(|| (!text.is_empty()).then(|| text.to_string()));
+    message
+}
+
+fn round_latency(elapsed: Duration) -> f64 {
+    (elapsed.as_secs_f64() * 100.0).round() / 100.0
+}
+
+fn prefix_chars(text: &str) -> String {
+    text.chars().take(MESSAGE_PREFIX_CHARS).collect()
+}
+
+fn sanitize_result(result: &ProbeResult, redactor: &Redactor) -> ProbeResult {
+    let mut clean = result.clone();
+    clean.error = result.error.as_deref().map(|text| redactor.redact(text));
+    clean.reason = result.reason.as_deref().map(|text| redactor.redact(text));
+    clean
+}

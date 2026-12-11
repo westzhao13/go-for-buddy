@@ -357,6 +357,7 @@ dependencies = [
 name = "goforbuddy-core"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "regex",
  "reqwest",
@@ -365,6 +366,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "unicode-segmentation",
  "url",
 ]
