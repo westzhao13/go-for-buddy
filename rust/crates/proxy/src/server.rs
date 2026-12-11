@@ -9,13 +9,14 @@ use std::{
 };
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::serve::Listener;
 use axum::Router;
+use futures_util::StreamExt;
 use goforbuddy_core::{redact::Redactor, session::session_id_for_body};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
@@ -26,8 +27,9 @@ use crate::router::{is_allowed, is_unsafe_path, normalized_path, HEALTH_BODY};
 use crate::stream::body_marks_stream;
 use crate::upstream::upstream_url;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -62,6 +64,7 @@ pub struct ProxyConfig {
     pub inject_session_header: bool,
     pub timeout: Duration,
     pub api_key: String,
+    pub max_body_bytes: usize,
     /// Private so external code cannot bypass `with_log` and `log`.
     log: Option<LogHook>,
 }
@@ -75,6 +78,7 @@ impl fmt::Debug for ProxyConfig {
             .field("user_agent", &self.user_agent)
             .field("inject_session_header", &self.inject_session_header)
             .field("timeout", &self.timeout)
+            .field("max_body_bytes", &self.max_body_bytes)
             .field("api_key", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -96,8 +100,14 @@ impl ProxyConfig {
             inject_session_header,
             timeout,
             api_key: api_key.into(),
+            max_body_bytes: MAX_BODY_BYTES,
             log: None,
         }
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
     }
 
     /// Installs the only externally reachable log callback.
@@ -132,6 +142,20 @@ struct AppState {
     client: reqwest::Client,
 }
 
+#[derive(Clone)]
+struct DownstreamDisconnect {
+    disconnected: watch::Receiver<bool>,
+}
+
+impl DownstreamDisconnect {
+    async fn changed(&mut self) {
+        if *self.disconnected.borrow() {
+            return;
+        }
+        let _ = self.disconnected.changed().await;
+    }
+}
+
 pub fn router(config: ProxyConfig) -> Router {
     let client = reqwest::Client::builder()
         .timeout(config.timeout)
@@ -161,7 +185,8 @@ pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), Ser
     let app = router(config);
     loop {
         let (stream, _) = listener.accept().await;
-        let app = app.clone();
+        let disconnect = stream.downstream_disconnect();
+        let app = app.clone().layer(Extension(disconnect));
         let connection_log_config = connection_log_config.clone();
         tokio::spawn(async move {
             let mut builder = http1::Builder::new();
@@ -272,10 +297,14 @@ fn header_limit_message() -> String {
 }
 
 struct PrefetchedStream {
-    stream: TcpStream,
+    reader: Option<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
     prefix: Vec<u8>,
     offset: usize,
     remaining_body: usize,
+    disconnect: DownstreamDisconnect,
+    disconnect_sender: watch::Sender<bool>,
+    disconnect_monitor: Option<JoinHandle<()>>,
 }
 
 impl PrefetchedStream {
@@ -283,12 +312,49 @@ impl PrefetchedStream {
         let request_end = request_extent(&prefix).unwrap_or(prefix.len());
         let remaining_body = request_end.saturating_sub(prefix.len());
         prefix.truncate(request_end);
-        Self {
-            stream,
+        let (reader, writer) = stream.into_split();
+        let (disconnect_sender, disconnected) = watch::channel(false);
+        let mut stream = Self {
+            reader: Some(reader),
+            writer,
             prefix,
             offset: 0,
             remaining_body,
+            disconnect: DownstreamDisconnect { disconnected },
+            disconnect_sender,
+            disconnect_monitor: None,
+        };
+        if remaining_body == 0 {
+            stream.start_disconnect_monitor();
         }
+        stream
+    }
+
+    fn downstream_disconnect(&self) -> DownstreamDisconnect {
+        self.disconnect.clone()
+    }
+
+    fn start_disconnect_monitor(&mut self) {
+        if self.disconnect_monitor.is_some() {
+            return;
+        }
+        let Some(mut reader) = self.reader.take() else {
+            self.disconnect_sender.send_replace(true);
+            return;
+        };
+        let disconnect_sender = self.disconnect_sender.clone();
+        self.disconnect_monitor = Some(tokio::spawn(async move {
+            let mut discard = [0u8; PREFLIGHT_CHUNK_BYTES];
+            loop {
+                match reader.read(&mut discard).await {
+                    Ok(0) | Err(_) => {
+                        disconnect_sender.send_replace(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }));
     }
 }
 
@@ -307,24 +373,45 @@ impl AsyncRead for PrefetchedStream {
             let count = available.len().min(buffer.remaining());
             buffer.put_slice(&available[..count]);
             this.offset += count;
+            if this.offset == this.prefix.len() && this.remaining_body == 0 {
+                this.start_disconnect_monitor();
+            }
             return Poll::Ready(Ok(()));
         }
 
         if this.remaining_body == 0 {
+            this.start_disconnect_monitor();
             return Poll::Ready(Ok(()));
         }
 
+        let Some(reader) = this.reader.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "request reader is managed by the disconnect monitor",
+            )));
+        };
         let count_limit = this.remaining_body.min(buffer.remaining());
         let mut limited = ReadBuf::new(buffer.initialize_unfilled_to(count_limit));
-        match Pin::new(&mut this.stream).poll_read(context, &mut limited) {
+        match Pin::new(reader).poll_read(context, &mut limited) {
             Poll::Ready(Ok(())) => {
                 let count = limited.filled().len();
                 this.remaining_body -= count;
                 buffer.advance(count);
+                if this.remaining_body == 0 {
+                    this.start_disconnect_monitor();
+                }
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
+impl Drop for PrefetchedStream {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.disconnect_monitor.take() {
+            monitor.abort();
         }
     }
 }
@@ -336,17 +423,17 @@ impl AsyncWrite for PrefetchedStream {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_write(context, buffer)
+        Pin::new(&mut this.writer).poll_write(context, buffer)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_flush(context)
+        Pin::new(&mut this.writer).poll_flush(context)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_shutdown(context)
+        Pin::new(&mut this.writer).poll_shutdown(context)
     }
 }
 
@@ -586,7 +673,7 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
                 "response {request_line} status={status} duration_ms={}",
                 started.elapsed().as_millis()
             ));
-            relay_response(upstream, false).await
+            relay_response(upstream, false, None).await
         }
         Err(error) => {
             state.config.log(&format!(
@@ -601,7 +688,11 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
     }
 }
 
-async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
+async fn forward_chat(
+    State(state): State<Arc<AppState>>,
+    disconnect: Option<Extension<DownstreamDisconnect>>,
+    request: Request,
+) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     let started = Instant::now();
@@ -624,12 +715,15 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         );
     }
 
-    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+    let body = match axum::body::to_bytes(body, state.config.max_body_bytes).await {
         Ok(body) => body,
         Err(_) => {
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                &format!("request body exceeds {} byte limit", MAX_BODY_BYTES),
+                &format!(
+                    "request body exceeds {} byte limit",
+                    state.config.max_body_bytes
+                ),
             )
         }
     };
@@ -664,7 +758,12 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
                 "response {request_line} status={status} duration_ms={}",
                 started.elapsed().as_millis()
             ));
-            relay_response(upstream, streaming).await
+            relay_response(
+                upstream,
+                streaming,
+                disconnect.map(|Extension(disconnect)| disconnect),
+            )
+            .await
         }
         Err(error) => {
             state.config.log(&format!(
@@ -679,7 +778,11 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
     }
 }
 
-async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Response {
+async fn relay_response(
+    upstream: reqwest::Response,
+    streaming: bool,
+    disconnect: Option<DownstreamDisconnect>,
+) -> Response {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let default_type = if streaming {
@@ -694,7 +797,7 @@ async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Respons
         .unwrap_or_else(|| HeaderValue::from_static(default_type));
 
     if streaming {
-        let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+        let mut response = Response::new(streaming_body(upstream, disconnect));
         *response.status_mut() = status;
         response
             .headers_mut()
@@ -722,6 +825,26 @@ async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Respons
             ),
         }
     }
+}
+
+fn streaming_body(upstream: reqwest::Response, disconnect: Option<DownstreamDisconnect>) -> Body {
+    let chunks = upstream.bytes_stream();
+    let Some(disconnect) = disconnect else {
+        return Body::from_stream(chunks);
+    };
+    let stream = futures_util::stream::unfold(
+        (chunks, disconnect),
+        |(mut chunks, mut disconnect)| async move {
+            tokio::select! {
+                biased;
+                _ = disconnect.changed() => None,
+                chunk = chunks.next() => {
+                    chunk.map(|chunk| (chunk, (chunks, disconnect)))
+                }
+            }
+        },
+    );
+    Body::from_stream(stream)
 }
 
 fn not_found_from_path(path: &str) -> Response {
@@ -773,6 +896,20 @@ mod tests {
         assert_eq!(lines.lock().unwrap().as_slice(), ["Bearer <redacted>"]);
     }
 
+    #[test]
+    fn proxy_config_defaults_body_limit_to_public_limit() {
+        let config = ProxyConfig::new(
+            0,
+            "http://127.0.0.1".parse().unwrap(),
+            "test-agent",
+            false,
+            Duration::from_secs(1),
+            "test-key",
+        );
+
+        assert_eq!(config.max_body_bytes, MAX_BODY_BYTES);
+    }
+
     #[tokio::test]
     async fn non_stream_relay_does_not_add_connection_close() {
         let upstream = axum::http::Response::builder()
@@ -782,7 +919,7 @@ mod tests {
             .unwrap()
             .into();
 
-        let response = relay_response(upstream, false).await;
+        let response = relay_response(upstream, false, None).await;
 
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(

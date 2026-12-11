@@ -15,6 +15,7 @@ use goforbuddy_proxy::server::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 #[derive(Clone, Debug, Default)]
 struct Recorded {
@@ -137,25 +138,40 @@ async fn spawn_upstream() -> (SocketAddr, UpstreamState) {
 }
 
 async fn spawn_proxy(upstream: SocketAddr) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let config = ProxyConfig::new(
-        address.port(),
+    spawn_proxy_with_options(
         format!(
             "http://127.0.0.1:{}/inference/go/openai/v1",
             upstream.port()
-        )
-        .parse()
-        .unwrap(),
+        ),
+        "test-key-123",
+        None,
+    )
+    .await
+    .0
+}
+
+async fn spawn_proxy_with_options(
+    upstream_base: String,
+    api_key: &str,
+    max_body_bytes: Option<usize>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut config = ProxyConfig::new(
+        address.port(),
+        upstream_base.parse().unwrap(),
         "opencode-go-bridge/1.0 (WorkBuddy)",
         true,
         Duration::from_secs(600),
-        "test-key-123",
+        api_key,
     );
-    tokio::spawn(async move {
+    if let Some(max_body_bytes) = max_body_bytes {
+        config = config.with_max_body_bytes(max_body_bytes);
+    }
+    let server = tokio::spawn(async move {
         serve(listener, config).await.unwrap();
     });
-    address
+    (address, server)
 }
 
 fn client() -> reqwest::Client {
@@ -242,6 +258,83 @@ async fn read_raw_http_head(stream: &mut TcpStream) -> (Vec<u8>, usize) {
         }
     };
     (response, header_end)
+}
+
+async fn read_until_marker(stream: &mut TcpStream, marker: &[u8], max_bytes: usize) -> Vec<u8> {
+    let mut response = Vec::new();
+    loop {
+        if response
+            .windows(marker.len())
+            .any(|window| window == marker)
+        {
+            return response;
+        }
+        assert!(
+            response.len() < max_bytes,
+            "raw test response exceeded {max_bytes} bytes before marker"
+        );
+
+        let mut chunk = [0u8; 1024];
+        let count = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("raw test streaming response timed out")
+            .expect("raw test streaming response read failed");
+        assert!(count > 0, "stream closed before the response marker");
+        response.extend_from_slice(&chunk[..count]);
+    }
+}
+
+async fn spawn_disconnect_upstream() -> (SocketAddr, JoinHandle<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("raw upstream accept timed out")
+            .expect("raw upstream accept failed");
+        let (request, header_end) = read_raw_http_head(&mut stream).await;
+        let head = std::str::from_utf8(&request[..header_end]).unwrap();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let request_end = header_end + content_length;
+        if request.len() < request_end {
+            let mut body = vec![0u8; request_end - request.len()];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut body))
+                .await
+                .expect("raw upstream request body timed out")
+                .expect("raw upstream request body read failed");
+        }
+
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "content-type: text/event-stream\r\n",
+            "cache-control: no-cache\r\n",
+            "transfer-encoding: chunked\r\n",
+            "connection: close\r\n",
+            "\r\n",
+            "d\r\ndata: first\n\n\r\n"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream.write_all(response.as_bytes()),
+        )
+        .await
+        .expect("raw upstream response write timed out")
+        .expect("raw upstream response write failed");
+
+        let mut probe = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut probe)).await,
+            Ok(Ok(0))
+        )
+    });
+    (address, upstream)
 }
 
 #[tokio::test]
@@ -574,6 +667,52 @@ async fn chat_forwarding_injects_golden_session_and_body_bytes() {
 }
 
 #[tokio::test]
+async fn oversized_chat_body_returns_413_without_calling_upstream() {
+    const BODY_LIMIT: usize = 16;
+
+    let (upstream, state) = spawn_upstream().await;
+    let (proxy, server) = spawn_proxy_with_options(
+        format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        ),
+        "test-key-123",
+        Some(BODY_LIMIT),
+    )
+    .await;
+
+    let response = client()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            proxy.port()
+        ))
+        .header("Content-Type", "application/json")
+        .body("body-larger-than-limit")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let payload: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+    assert_eq!(
+        payload["error"]["message"],
+        format!("request body exceeds {BODY_LIMIT} byte limit")
+    );
+    assert!(
+        state.take().method.is_none(),
+        "oversized request must not reach upstream"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn streaming_request_is_relayed_incrementally() {
     let (upstream, state) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
@@ -666,6 +805,68 @@ async fn streaming_raw_response_sends_connection_close_and_preserves_sse() {
 }
 
 #[tokio::test]
+async fn client_disconnect_closes_upstream_stream_on_every_retry() {
+    for iteration in 0..10 {
+        let (upstream, upstream_task) = spawn_disconnect_upstream().await;
+        let (proxy, server) = spawn_proxy_with_options(
+            format!(
+                "http://127.0.0.1:{}/inference/go/openai/v1",
+                upstream.port()
+            ),
+            "test-key-123",
+            None,
+        )
+        .await;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "disconnect stream please"}],
+            "stream": true
+        }))
+        .unwrap();
+        let request_head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            proxy.port(),
+            body.len()
+        );
+        let mut request = request_head.into_bytes();
+        request.extend_from_slice(&body);
+
+        let mut downstream =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(proxy))
+                .await
+                .expect("raw downstream connect timed out")
+                .expect("raw downstream connect failed");
+        tokio::time::timeout(Duration::from_secs(2), downstream.write_all(&request))
+            .await
+            .expect("raw downstream request write timed out")
+            .expect("raw downstream request write failed");
+        let response = read_until_marker(&mut downstream, b"data: first\n\n", 16 * 1024).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "iteration {iteration} got: {response}"
+        );
+        assert!(
+            response.contains("content-type: text/event-stream"),
+            "iteration {iteration} got: {response}"
+        );
+        drop(downstream);
+
+        let saw_eof = tokio::time::timeout(Duration::from_secs(3), upstream_task)
+            .await
+            .unwrap_or_else(|_| panic!("iteration {iteration}: upstream task timed out"))
+            .expect("raw upstream task panicked");
+        assert!(
+            saw_eof,
+            "iteration {iteration}: upstream did not observe EOF within 2s"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
 async fn non_stream_raw_response_keeps_content_length_without_connection_close() {
     let (upstream, _) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
@@ -745,6 +946,47 @@ async fn upstream_authorization_failure_passes_through() {
         state.take().method.is_some(),
         "failure must come from upstream"
     );
+}
+
+#[tokio::test]
+async fn closed_upstream_returns_502_bridge_error_without_api_key() {
+    const API_KEY: &str = "configured-live-key-123456";
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_upstream = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let (proxy, server) = spawn_proxy_with_options(
+        format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            closed_upstream.port()
+        ),
+        API_KEY,
+        None,
+    )
+    .await;
+
+    let response = client()
+        .get(format!("http://127.0.0.1:{}/v1/models", proxy.port()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = response.text().await.unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+    assert!(
+        !body.contains(API_KEY),
+        "response leaked configured API key"
+    );
+
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
