@@ -387,6 +387,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "goforbuddy-core",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",

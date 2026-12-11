@@ -178,6 +178,43 @@ async fn send_raw_http(proxy: SocketAddr, request: String) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+async fn read_one_http_response(stream: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0u8; 1024];
+        let count = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("raw test response head timed out")
+            .expect("raw test response head read failed");
+        assert!(count > 0, "connection closed before a response head");
+        response.extend_from_slice(&chunk[..count]);
+        if let Some(position) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+
+    let head = std::str::from_utf8(&response[..header_end]).unwrap();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    while response.len() < header_end + content_length {
+        let mut chunk = [0u8; 1024];
+        let count = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("raw test response body timed out")
+            .expect("raw test response body read failed");
+        assert!(count > 0, "connection closed before the response body");
+        response.extend_from_slice(&chunk[..count]);
+    }
+    response.truncate(header_end + content_length);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
 #[tokio::test]
 async fn model_forwarding_logs_only_safe_request_details() {
     let (upstream, state) = spawn_upstream().await;
@@ -501,6 +538,106 @@ async fn chunked_request_is_rejected_with_411() {
 
     assert!(text.starts_with("HTTP/1.1 411"), "got: {text}");
     assert!(text.contains("bridge_error"));
+}
+
+#[tokio::test]
+async fn sequential_second_request_on_reused_connection_is_not_served() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let first = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        proxy.port()
+    );
+    stream.write_all(first.as_bytes()).await.unwrap();
+
+    let first_response = read_one_http_response(&mut stream).await;
+    assert!(
+        first_response.starts_with("HTTP/1.1 200"),
+        "got: {first_response}"
+    );
+
+    let second = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy.port()
+    );
+    let _ = stream.write_all(second.as_bytes()).await;
+    let mut remainder = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut remainder))
+        .await
+        .expect("connection stayed open after the first response");
+    if let Err(error) = read {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    let remainder = String::from_utf8_lossy(&remainder);
+
+    assert!(
+        !remainder.contains("HTTP/1.1"),
+        "second request was served: {remainder}"
+    );
+}
+
+#[tokio::test]
+async fn pipelined_second_request_is_ignored_after_first_response() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n\
+         GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy.port(),
+        proxy.port()
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert_eq!(
+        response.matches("HTTP/1.1 ").count(),
+        1,
+        "pipelined request produced multiple responses: {response}"
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+    assert!(
+        state.take().method.is_none(),
+        "pipelined request reached upstream"
+    );
+}
+
+#[tokio::test]
+async fn split_request_body_is_read_after_prefetched_head() {
+    let (upstream, state) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "split-body-marker-".repeat(1024)}],
+        "stream": false
+    }))
+    .unwrap();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+        proxy.port(),
+        body.len()
+    );
+    let split = head.len() + 1024;
+    let mut request = head.into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&request[..split]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    stream.write_all(&request[split..]).await.unwrap();
+
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("split request response timed out")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    let recorded = state.take();
+    assert!(
+        response.starts_with("HTTP/1.1 201"),
+        "got: {response}; upstream: {recorded:?}"
+    );
+    assert_eq!(recorded.body.as_deref(), Some(body.as_slice()));
 }
 
 #[tokio::test]

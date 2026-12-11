@@ -14,8 +14,11 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use axum::serve::Listener;
 use axum::Router;
 use goforbuddy_core::{redact::Redactor, session::session_id_for_body};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use url::Url;
 
 use crate::headers::upstream_headers;
@@ -137,11 +140,26 @@ pub fn router(config: ProxyConfig) -> Router {
         .with_state(state)
 }
 
+/// Serves exactly one HTTP/1 request per accepted TCP connection.
+///
+/// `PrefetchedStream` exposes EOF after the first request head and its declared
+/// `Content-Length` body, so clients must open a fresh connection for each
+/// request. This keeps request framing deterministic while retaining the
+/// preflight JSON error for oversized first heads.
 pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), ServeError> {
-    let listener = PreflightListener::new(listener)?;
-    axum::serve(listener, router(config))
-        .await
-        .map_err(ServeError::Io)
+    let mut listener = PreflightListener::new(listener)?;
+    let app = router(config);
+    loop {
+        let (stream, _) = listener.accept().await;
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut builder = http1::Builder::new();
+            builder.half_close(true);
+            let _ = builder
+                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                .await;
+        });
+    }
 }
 
 pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
@@ -219,14 +237,19 @@ struct PrefetchedStream {
     stream: TcpStream,
     prefix: Vec<u8>,
     offset: usize,
+    remaining_body: usize,
 }
 
 impl PrefetchedStream {
-    fn new(stream: TcpStream, prefix: Vec<u8>) -> Self {
+    fn new(stream: TcpStream, mut prefix: Vec<u8>) -> Self {
+        let request_end = request_extent(&prefix).unwrap_or(prefix.len());
+        let remaining_body = request_end.saturating_sub(prefix.len());
+        prefix.truncate(request_end);
         Self {
             stream,
             prefix,
             offset: 0,
+            remaining_body,
         }
     }
 }
@@ -238,10 +261,10 @@ impl AsyncRead for PrefetchedStream {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if this.offset < this.prefix.len() {
-            if buffer.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
             let available = &this.prefix[this.offset..];
             let count = available.len().min(buffer.remaining());
             buffer.put_slice(&available[..count]);
@@ -249,7 +272,22 @@ impl AsyncRead for PrefetchedStream {
             return Poll::Ready(Ok(()));
         }
 
-        Pin::new(&mut this.stream).poll_read(context, buffer)
+        if this.remaining_body == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let count_limit = this.remaining_body.min(buffer.remaining());
+        let mut limited = ReadBuf::new(buffer.initialize_unfilled_to(count_limit));
+        match Pin::new(&mut this.stream).poll_read(context, &mut limited) {
+            Poll::Ready(Ok(())) => {
+                let count = limited.filled().len();
+                this.remaining_body -= count;
+                buffer.advance(count);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
     }
 }
 
@@ -356,6 +394,44 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|position| position + 4)
+}
+
+fn request_extent(request: &[u8]) -> Option<usize> {
+    let head_end = find_header_end(request)?;
+    Some(head_end.saturating_add(declared_content_length(&request[..head_end]).unwrap_or(0)))
+}
+
+fn declared_content_length(request_head: &[u8]) -> Option<usize> {
+    let request_line_end = request_head
+        .windows(2)
+        .position(|window| window == b"\r\n")?;
+    let headers_start = request_line_end + 2;
+    let headers_end = request_head.len().checked_sub(2)?;
+    if headers_start > headers_end {
+        return None;
+    }
+
+    let mut content_length = None;
+    let mut cursor = headers_start;
+    while cursor < headers_end {
+        let line_end = request_head[cursor..headers_end]
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + cursor;
+        let line = &request_head[cursor..line_end];
+        let colon = line.iter().position(|byte| *byte == b':')?;
+        let name = &line[..colon];
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let value = trim_ascii_whitespace(&line[colon + 1..]);
+            let parsed = std::str::from_utf8(value).ok()?.parse::<usize>().ok()?;
+            if content_length.is_some_and(|existing| existing != parsed) {
+                return None;
+            }
+            content_length = Some(parsed);
+        }
+        cursor = line_end + 2;
+    }
+    content_length
 }
 
 fn raw_header_bytes(request_head: &[u8]) -> Option<usize> {
