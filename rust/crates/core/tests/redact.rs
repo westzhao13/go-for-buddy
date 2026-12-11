@@ -27,6 +27,19 @@ fn short_known_secret_is_ignored_like_swift() {
 }
 
 #[test]
+fn generic_probe_reason_redacts_known_secret_and_workspace_id() {
+    let secret = "opaque-live-key-1234567890".to_string();
+    let output = redact(
+        "failed with opaque-live-key-1234567890 for wrk_TESTWORKSPACE123456",
+        &[secret],
+    );
+
+    assert_eq!(output, "failed with <redacted> for <workspace>");
+    assert!(!output.contains("opaque-live-key-1234567890"));
+    assert!(!output.contains("wrk_TESTWORKSPACE123456"));
+}
+
+#[test]
 fn common_credential_fields_are_redacted() {
     let input = "\
 apiKey=abcdefghijklmnop clientAPIKey: qrstuvwxyz123456
