@@ -22,14 +22,32 @@ struct GoForBuddy {
                 SensitiveData.print(proxy.statusText())
                 exit(0)
             case "--start":
+                guard WorkBuddyAdapter.isInstalled() else {
+                    let text = "未安装 WorkBuddy，代理未启动；请先安装 WorkBuddy"
+                    Log.write("CLI 启动代理：\(text)")
+                    SensitiveData.print(text)
+                    exit(1)
+                }
                 let text = proxy.start()
                 Log.write("CLI 启动代理：\(text)")
                 SensitiveData.print(text)
+                if proxy.health().ok {
+                    ModelWorkflow.autoWriteAfterProxyStart()
+                }
                 exit(proxy.health().ok ? 0 : 1)
             case "--start-legacy-bridge":
+                guard WorkBuddyAdapter.isInstalled() else {
+                    let text = "未安装 WorkBuddy，代理未启动；请先安装 WorkBuddy"
+                    Log.write("CLI 启动旧桥：\(text)")
+                    SensitiveData.print(text)
+                    exit(1)
+                }
                 let text = proxy.startLegacyBridge()
                 Log.write("CLI 启动旧桥：\(text)")
                 SensitiveData.print(text)
+                if proxy.health().ok {
+                    ModelWorkflow.autoWriteAfterProxyStart()
+                }
                 exit(proxy.health().ok ? 0 : 1)
             case "--stop":
                 let text = proxy.stop()

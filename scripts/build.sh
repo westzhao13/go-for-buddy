@@ -40,6 +40,10 @@ if [[ -f "$ROOT/Resources/GoForBuddy.icns" ]]; then
     cp "$ROOT/Resources/GoForBuddy.icns" "$APP/Contents/Resources/GoForBuddy.icns"
     echo "→ 已打包图标 Resources/GoForBuddy.icns"
 fi
+if [[ -f "$ROOT/Resources/MenuBarGlyph.png" ]]; then
+    cp "$ROOT/Resources/MenuBarGlyph.png" "$APP/Contents/Resources/MenuBarGlyph.png"
+    echo "→ 已打包菜单栏图标 Resources/MenuBarGlyph.png"
+fi
 
 echo "→ 编译 Sources/*.swift"
 swiftc -O -warnings-as-errors -parse-as-library \

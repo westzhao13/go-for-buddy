@@ -269,13 +269,17 @@ final class ProxyManager {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    static let autoWriteKey = "autoWriteWorkBuddyConfig"
+
     private var statusItem: NSStatusItem!
     private var usageItem: NSMenuItem!
     private var statusLine: NSMenuItem!
     private var startItem: NSMenuItem!
     private var stopItem: NSMenuItem!
     private var probeItem: NSMenuItem!
-    private var writeItem: NSMenuItem!
+    private var manualWriteItem: NSMenuItem!
+    private var restoreItem: NSMenuItem!
+    private var autoWriteItem: NSMenuItem!
     private var busy = false
     private var timer: Timer?
     private let proxy = ProxyManager()
@@ -290,6 +294,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastUsageAttempt: Date?
     private var hud: NSPanel?
     private var configWindow: ConfigWindowController?
+
+    private var autoWriteEnabled: Bool {
+        get {
+            let defaults = UserDefaults.standard
+            return defaults.object(forKey: AppDelegate.autoWriteKey) == nil
+                ? true
+                : defaults.bool(forKey: AppDelegate.autoWriteKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: AppDelegate.autoWriteKey)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -309,7 +325,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let result = self.startServer()
             Log.write("自动启动代理：\(result)")
-            DispatchQueue.main.async { self.refresh() }
+            let healthy = self.proxy.health(timeout: 1).ok
+            DispatchQueue.main.async {
+                self.refresh()
+                if healthy {
+                    self.autoWriteIfNeeded()
+                }
+            }
         }
 
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
@@ -326,9 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func buildMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = statusIcon(healthy: false)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = statusIcon()
         statusItem.button?.imagePosition = .imageOnly
+        statusItem.button?.appearsDisabled = true
         statusItem.button?.toolTip = "Go for Buddy · 检测中"
         installMenu()
     }
@@ -358,9 +381,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         probeItem.target = self
         menu.addItem(probeItem)
 
-        writeItem = NSMenuItem(title: "写入 WorkBuddy 配置…", action: #selector(writeWorkBuddy), keyEquivalent: "")
-        writeItem.target = self
-        menu.addItem(writeItem)
+        let configItem = NSMenuItem(title: "配置管理", action: nil, keyEquivalent: "")
+        let configMenu = NSMenu()
+        manualWriteItem = NSMenuItem(
+            title: "手动写入 WorkBuddy 配置…",
+            action: #selector(writeWorkBuddy),
+            keyEquivalent: ""
+        )
+        manualWriteItem.target = self
+        configMenu.addItem(manualWriteItem)
+
+        restoreItem = NSMenuItem(
+            title: "还原（移除 Go 模型）…",
+            action: #selector(removeWorkBuddyEntries),
+            keyEquivalent: ""
+        )
+        restoreItem.target = self
+        configMenu.addItem(restoreItem)
+
+        configMenu.addItem(.separator())
+        autoWriteItem = NSMenuItem(
+            title: "启动后自动写入",
+            action: #selector(toggleAutoWrite),
+            keyEquivalent: ""
+        )
+        autoWriteItem.target = self
+        configMenu.addItem(autoWriteItem)
+        configItem.submenu = configMenu
+        menu.addItem(configItem)
+        updateConfigManagementItems()
 
         let configAPI = NSMenuItem(title: "配置 API…", action: #selector(configureAPI), keyEquivalent: ",")
         configAPI.target = self
@@ -430,23 +479,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    private func statusIcon(healthy: Bool) -> NSImage? {
-        Self.makeStatusIcon(healthy: healthy)
+    private func statusIcon() -> NSImage? {
+        Self.makeStatusIcon()
     }
 
-    static func makeStatusIcon(healthy: Bool) -> NSImage? {
-        let source = Self.applicationIcon()
-            ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
-        let size = NSSize(width: 18, height: 18)
+    /// 菜单栏专用 16pt 品牌飘带（与 App 图标同源），绿色在明暗两种菜单栏上都可读。
+    static func makeStatusIcon() -> NSImage? {
+        if let path = Bundle.main.path(forResource: "MenuBarGlyph", ofType: "png"),
+           let image = NSImage(contentsOfFile: path) {
+            image.size = NSSize(width: 16, height: 16)
+            image.isTemplate = false
+            image.accessibilityDescription = "Go for Buddy"
+            return image
+        }
+        return makeFallbackStatusIcon()
+    }
+
+    /// 资源缺失时的兜底：同色系简化 mark，保证菜单栏不会消失。
+    private static func makeFallbackStatusIcon() -> NSImage? {
+        let size = NSSize(width: 16, height: 16)
         let image = NSImage(size: size, flipped: false) { rect in
-            source.draw(
-                in: rect,
-                from: .zero,
-                operation: .sourceOver,
-                fraction: healthy ? 1 : 0.4,
-                respectFlipped: true,
-                hints: [.interpolation: NSImageInterpolation.high]
+            let inset: CGFloat = 1.5
+            let body = NSRect(
+                x: inset,
+                y: inset,
+                width: rect.width - inset * 2,
+                height: rect.height - inset * 2
             )
+            NSColor(srgbRed: 14 / 255, green: 207 / 255, blue: 111 / 255, alpha: 1).setFill()
+            NSBezierPath(roundedRect: body, xRadius: 3.5, yRadius: 3.5).fill()
+
+            // 挖空的播放三角保留“Go”语义。
+            let triangle = NSBezierPath()
+            triangle.move(to: NSPoint(x: rect.midX - 2.5, y: rect.midY - 3.5))
+            triangle.line(to: NSPoint(x: rect.midX - 2.5, y: rect.midY + 3.5))
+            triangle.line(to: NSPoint(x: rect.midX + 4, y: rect.midY))
+            triangle.close()
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            NSColor.black.setFill()
+            triangle.fill()
+            NSGraphicsContext.restoreGraphicsState()
             return true
         }
         image.accessibilityDescription = "Go for Buddy"
@@ -470,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         refreshUsage(force: false)
+        updateConfigManagementItems()
     }
 
     private func refreshUsage(force: Bool) {
@@ -547,8 +621,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let health = self.proxy.health()
             let pid = self.proxy.listeningPID()
             let config = ConfigStore.active()
+            let workBuddyInstalled = WorkBuddyAdapter.isInstalled()
             DispatchQueue.main.async {
-                self.apply(health: health, pid: pid, config: config)
+                self.apply(
+                    health: health,
+                    pid: pid,
+                    config: config,
+                    workBuddyInstalled: workBuddyInstalled
+                )
                 self.refreshing = false
             }
         }
@@ -556,7 +636,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func apply(health: (ok: Bool, detail: String),
                        pid: Int32?,
-                       config: Result<ProviderProfile, ConfigError>) {
+                       config: Result<ProviderProfile, ConfigError>,
+                       workBuddyInstalled: Bool) {
         if busy { return }
         lastCheck = Date()
         let stamp = AppDelegate.timeText(lastCheck)
@@ -565,18 +646,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             error = failure.description
         }
 
-        statusItem.button?.image = statusIcon(healthy: health.ok && error == nil)
+        statusItem.button?.appearsDisabled = !(health.ok && error == nil)
         if let error = error {
             statusItem.button?.toolTip = "Go for Buddy · 配置错误 · \(stamp)"
             statusLine.title = "配置错误：\(error)"
         } else {
             statusItem.button?.toolTip = health.ok
                 ? "Go for Buddy · 运行中（127.0.0.1:\(Const.port)）· \(stamp) 检测"
-                : "Go for Buddy · 未运行（\(health.detail)）· \(stamp) 检测"
+                : workBuddyInstalled
+                    ? "Go for Buddy · 未运行（\(health.detail)）· \(stamp) 检测"
+                    : "Go for Buddy · 未安装 WorkBuddy · \(stamp) 检测"
             let pidText = pid.map { " · PID \($0)" } ?? ""
             statusLine.title = health.ok
                 ? "代理：运行中 · 127.0.0.1:\(Const.port)\(pidText) · \(stamp)"
-                : "代理：未运行（\(health.detail)）· \(stamp)"
+                : workBuddyInstalled
+                    ? "代理：未运行（\(health.detail)）· \(stamp)"
+                    : "代理：未启动（未安装 WorkBuddy）· \(stamp)"
         }
         startItem.isEnabled = !health.ok
         stopItem.isEnabled = health.ok
@@ -597,7 +682,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func startProxy() { perform("启动代理") { self.startServer() } }
+    @objc private func startProxy() {
+        guard WorkBuddyAdapter.isInstalled() else {
+            presentWorkBuddyMissingAlert()
+            return
+        }
+        perform("启动代理") {
+            let result = self.startServer()
+            DispatchQueue.main.async { self.autoWriteIfNeeded() }
+            return result
+        }
+    }
+
+    /// 代理可用即写入（无论是谁启动的代理）；开关关闭或 WorkBuddy 未装时跳过。
+    private func autoWriteIfNeeded(proxyHealthy: Bool? = nil) {
+        guard proxyHealthy ?? proxy.health(timeout: 1).ok else { return }
+        guard autoWriteEnabled, WorkBuddyAdapter.isInstalled() else { return }
+        runModelWorkflow(write: true, automatic: true)
+    }
+
+    private func presentWorkBuddyMissingAlert() {
+        let alert = NSAlert()
+        alert.messageText = "未检测到 WorkBuddy"
+        alert.informativeText = "请先安装 WorkBuddy，再启动代理。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+        Log.write("启动代理被拒绝：未安装 WorkBuddy")
+    }
     @objc private func stopProxy() { perform("停止代理") { self.stopServer() } }
 
     private func currentServer() -> ProxyServer? {
@@ -616,6 +728,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         operationLock.lock()
         defer { operationLock.unlock() }
 
+        guard WorkBuddyAdapter.isInstalled() else {
+            return "未安装 WorkBuddy，代理未启动"
+        }
         if let server = currentServer(), server.isRunning {
             return "已在运行（内置代理）"
         }
@@ -684,6 +799,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refresh()
                 self.refreshUsage(force: true)
                 let ok = self.proxy.health(timeout: 1).ok
+                if ok {
+                    self.autoWriteIfNeeded(proxyHealthy: true)
+                }
                 return (ok, ok ? "✓ 已保存并重启代理" : "✕ \(restart)")
             }
             configWindow = controller
@@ -700,11 +818,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try ConfigStore.setActive(id: id)
                 let restart = self.restartServer()
                 Log.write("切换供应商：\(id)；\(restart)")
+                let healthy = self.proxy.health(timeout: 1).ok
                 DispatchQueue.main.async {
                     self.installMenu()
                     self.showHUDMessage("✓ 已切换到 \(title) 并重启代理", ok: true)
                     self.refresh()
                     self.refreshUsage(force: true)
+                    if healthy {
+                        self.autoWriteIfNeeded(proxyHealthy: true)
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -725,69 +847,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setBusy(_ flag: Bool) {
         busy = flag
         probeItem.isEnabled = !flag
-        writeItem.isEnabled = !flag
+        manualWriteItem.isEnabled = !flag
         if flag { statusLine.title = "拉取模型中…" }
     }
 
-    private func runModelWorkflow(write: Bool) {
+    private func runModelWorkflow(write: Bool, automatic: Bool = false) {
         guard !busy else { return }
         setBusy(true)
+        if automatic {
+            statusLine.title = "自动写入模型配置…"
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             var message = ""
             var ok = false
             do {
-                let profile = try ConfigStore.active().get()
-                let catalog = Catalog(profile: profile)
-                guard let base = catalog.baseURL else { throw CatalogError.badURL }
-                let all = try catalog.fetchModels()
-                let chat = all.filter { $0.type == "chat" }.sorted { $0.id < $1.id }
-                var cache = ProbeCache.load()
-                var results: [String: ProbeResult] = [:]
-                var todo: [ModelInfo] = []
-                for model in chat {
-                    if let hit = cache.reusable(profile: profile, modelID: model.id) {
-                        results[model.id] = hit
-                    } else {
-                        todo.append(model)
-                    }
-                }
-                Log.write("模型清单拉取：全部 \(all.count)，chat \(chat.count)，缓存命中 \(chat.count - todo.count)，待测 \(todo.count)")
-
-                if !todo.isEmpty {
-                    let fresh = Catalog.probeAll(models: todo, base: base, profile: profile) {
-                        done, total in
-                        DispatchQueue.main.async { self.statusLine.title = "测试模型 \(done)/\(total)…" }
-                    }
-                    for (id, result) in fresh {
-                        results[id] = result
-                        cache.store(result, profile: profile, modelID: id)
-                        Log.write("探活 \(id)：\(result.available ? "可用" : (result.reason ?? "失败"))")
-                    }
-                    cache.save()
-                }
-
-                let availableModels = chat.filter { results[$0.id]?.available == true }
-                let lockedModels = chat.filter { results[$0.id]?.available != true }
-                Log.write("探活结果：可用 \(availableModels.count)，锁定 \(lockedModels.count)")
-                for model in lockedModels {
-                    Log.write("锁定原因 \(model.id)：\(results[model.id]?.reason ?? "未知")")
+                let outcome = try ModelWorkflow.run(write: write) { done, total in
+                    DispatchQueue.main.async { self.statusLine.title = "测试模型 \(done)/\(total)…" }
                 }
 
                 if write {
-                    let report = try WorkBuddyAdapter.write(models: availableModels, profile: profile)
+                    guard let report = outcome.writeReport else {
+                        throw WorkBuddyError.noAvailableModels
+                    }
                     let backup = report.backupPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "无"
-                    message = "✓ 已写入 \(report.written) 条，保留其他供应商 \(report.preserved) 条 · 备份 \(backup)"
+                    message = automatic
+                        ? "✓ 自动写入 \(report.written) 条，保留其他供应商 \(report.preserved) 条"
+                        : "✓ 已写入 \(report.written) 条，保留其他供应商 \(report.preserved) 条 · 备份 \(backup)"
                     ok = true
-                    Log.write("WorkBuddy 写入：\(report.path)，写入 \(report.written)，保留 \(report.preserved)，备份 \(backup)")
                 } else {
-                    message = lockedModels.isEmpty
-                        ? "✓ 测试完成：\(availableModels.count) 个可用"
-                        : "✓ 测试完成：\(availableModels.count) 可用 / \(lockedModels.count) 锁定（原因见日志）"
+                    message = outcome.lockedModels.isEmpty
+                        ? "✓ 测试完成：\(outcome.availableModels.count) 个可用"
+                        : "✓ 测试完成：\(outcome.availableModels.count) 可用 / \(outcome.lockedModels.count) 锁定（原因见日志）"
                     ok = true
                 }
             } catch {
-                message = "✕ 操作失败：\(error)"
+                message = (automatic ? "✕ 自动写入失败：" : "✕ 操作失败：") + "\(error)"
                 Log.write("模型工作流失败：\(error)")
             }
             DispatchQueue.main.async {
@@ -796,6 +891,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refresh()
             }
         }
+    }
+
+    @objc private func removeWorkBuddyEntries() {
+        guard !busy else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let removed = try WorkBuddyAdapter.restoreByRemovingManagedEntries()
+                Log.write("WorkBuddy 还原：移除 \(removed) 条 Go 模型，其他供应商保留")
+                DispatchQueue.main.async {
+                    self.showHUDMessage("✓ 已移除 \(removed) 条 Go 模型 · 其他供应商保留", ok: true)
+                    self.refresh()
+                }
+            } catch {
+                Log.write("WorkBuddy 还原失败：\(error)")
+                DispatchQueue.main.async {
+                    self.showHUDMessage("✕ 还原失败：\(error)", ok: false)
+                }
+            }
+        }
+    }
+
+    @objc private func toggleAutoWrite() {
+        autoWriteEnabled.toggle()
+        updateConfigManagementItems()
+        Log.write("启动后自动写入：\(autoWriteEnabled ? "开" : "关")")
+    }
+
+    private func updateConfigManagementItems() {
+        guard manualWriteItem != nil, restoreItem != nil, autoWriteItem != nil else { return }
+        restoreItem.isEnabled = WorkBuddyAdapter.hasManagedEntries()
+        autoWriteItem.state = autoWriteEnabled ? .on : .off
     }
 
     private func showHUDMessage(_ message: String, ok: Bool) {

@@ -7,10 +7,21 @@ Go for Buddy 把 OpenCode Go 接到 WorkBuddy。菜单栏负责配置、用量�
 1. 打开 `build/GoForBuddy.app`。
 2. 点菜单「配置 API…」。
 3. 填 OpenCode Go API Key，点「保存并重启代理」。
-4. 点「拉取并测试模型」。
-5. 点「写入 WorkBuddy 配置…」。
+4. Go for Buddy 会自动启动代理，并把可用模型写入 WorkBuddy 配置。
+
+启动代理前会先检测 WorkBuddy（`/Applications` 或 `~/Applications` 下的 `WorkBuddy.app`，校验 Bundle ID `com.tencent.workbuddy.mac`）。未安装时代理不会启动，点「启动代理」会弹出安装提示。不想自动写入时，在「配置管理 › 启动后自动写入」取消勾选即可。
 
 WorkBuddy 的请求地址会写成 `http://127.0.0.1:8787/v1/chat/completions`，Key 固定写 `bridge`。真实 Key 只在 Go for Buddy 的凭据文件中。
+
+## 配置管理
+
+菜单「配置管理」包含三项：
+
+- **手动写入 WorkBuddy 配置…**：拉取模型、探活、写入 `~/.workbuddy/models.json`。
+- **还原（移除 Go 模型）…**：撤销植入——删除 Go for Buddy 写入的条目（按 `providerId` 与旧版 `vendor` 识别），保留其他供应商；动手前先把当前文件安全备份到 `models.json.bak-*`。没有 Go 条目时该项置灰。
+- **启动后自动写入**：默认开启。代理启动成功（无论是菜单、CLI 还是自动启动）后自动写入；关闭后只保留手动写入。
+
+还原不做“恢复最近备份”，因为自动写入常态化之后，最新备份往往就是我们自己上一次写入的产物，恢复它等于原地踏步；所以还原的语义是**移除**。自动写入失败（上游不可用、探活全失败、无可用模型）不影响已经运行中的代理，`models.json` 也不会被改动。「拉取并测试模型 ⌘T」仍然只探活、不写文件。
 
 ## 配置窗口
 
@@ -114,6 +125,7 @@ WorkBuddy 的请求地址会写成 `http://127.0.0.1:8787/v1/chat/completions`�
 - 写入前备份，原子替换，读回校验
 - 只保留最近 5 份备份
 - 本次 0 个可用模型时拒绝写入
+- 还原 = 移除 Go for Buddy 管理的条目；`models.json.bak-*` 仍保留最近 5 份，可手动用于文件级恢复
 
 ## 端口与进程
 
@@ -124,6 +136,7 @@ WorkBuddy 的请求地址会写成 `http://127.0.0.1:8787/v1/chat/completions`�
 - 端口由 Go for Buddy 占用：允许停止
 - 端口由其他程序占用：显示进程命令并拒绝停止
 - `--start` 启动 GoForBuddy 自身，不再启动旧 Python 桥
+- `--start` / `--start-legacy-bridge` 会先检测 WorkBuddy，未安装时退出码为 1；启动成功后自动写入 WorkBuddy 配置（失败只提示，不影响代理）
 
 旧桥回滚：
 
