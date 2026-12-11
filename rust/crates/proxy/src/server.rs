@@ -27,15 +27,20 @@ use crate::stream::body_marks_stream;
 use crate::upstream::upstream_url;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 const PREFLIGHT_CHUNK_BYTES: usize = 8 * 1024;
-const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
-const PREFLIGHT_BUFFER_LIMIT: usize =
-    MAX_HEADER_BYTES + MAX_REQUEST_LINE_BYTES + PREFLIGHT_CHUNK_BYTES;
+const HYPER_MAX_REQUEST_LINE_BYTES: usize = 65_534;
+const PREFLIGHT_HEAD_TERMINATOR_BYTES: usize = 4;
+const PREFLIGHT_MAX_IN_PROGRESS: usize = 64;
+const PREFLIGHT_BUFFER_LIMIT: usize = HYPER_MAX_REQUEST_LINE_BYTES
+    + MAX_HEADER_BYTES
+    + PREFLIGHT_HEAD_TERMINATOR_BYTES
+    + PREFLIGHT_CHUNK_BYTES;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_HEADER_CONTRIBUTION_BYTES: usize = 4;
 /// `header_bytes` charges at least four bytes per field, so this conservative
@@ -152,19 +157,47 @@ pub fn router(config: ProxyConfig) -> Router {
 /// preflight JSON error for oversized first heads.
 pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), ServeError> {
     let mut listener = PreflightListener::new(listener)?;
+    let connection_log_config = config.clone();
     let app = router(config);
     loop {
         let (stream, _) = listener.accept().await;
         let app = app.clone();
+        let connection_log_config = connection_log_config.clone();
         tokio::spawn(async move {
             let mut builder = http1::Builder::new();
             builder.half_close(true);
             builder.max_headers(PARSER_MAX_HEADERS);
-            let _ = builder
+            if let Err(error) = builder
                 .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
-                .await;
+                .await
+            {
+                connection_log_config.log(&connection_error_log_message(&error));
+            }
         });
     }
+}
+
+fn connection_error_log_message(error: &hyper::Error) -> String {
+    let kind = if error.is_parse_too_large() {
+        "parse_too_large"
+    } else if error.is_parse_status() {
+        "parse_status"
+    } else if error.is_parse_version_h2() {
+        "parse_version_h2"
+    } else if error.is_parse() {
+        "parse"
+    } else if error.is_user() {
+        "user"
+    } else if error.is_canceled() {
+        "canceled"
+    } else if error.is_closed() {
+        "closed"
+    } else if error.is_incomplete_message() {
+        "incomplete_message"
+    } else {
+        "other"
+    };
+    format!("connection error kind={kind}")
 }
 
 pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
@@ -320,19 +353,28 @@ impl AsyncWrite for PrefetchedStream {
 struct PreflightListener {
     receiver: mpsc::Receiver<(PrefetchedStream, SocketAddr)>,
     address: SocketAddr,
+    accept_task: JoinHandle<()>,
 }
 
 impl PreflightListener {
     fn new(listener: TcpListener) -> Result<Self, ServeError> {
         let address = listener.local_addr().map_err(ServeError::Io)?;
         let (sender, receiver) = mpsc::channel(64);
+        let capacity = Arc::new(Semaphore::new(PREFLIGHT_MAX_IN_PROGRESS));
 
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
+            let mut preflights = JoinSet::new();
             loop {
+                while preflights.try_join_next().is_some() {}
+                let permit = Arc::clone(&capacity)
+                    .acquire_owned()
+                    .await
+                    .expect("preflight semaphore must remain open");
                 match listener.accept().await {
                     Ok((stream, address)) => {
                         let sender = sender.clone();
-                        tokio::spawn(async move {
+                        preflights.spawn(async move {
+                            let _permit = permit;
                             if let Some(stream) = preflight_connection(stream).await {
                                 let _ = sender.send((stream, address)).await;
                             }
@@ -343,7 +385,17 @@ impl PreflightListener {
             }
         });
 
-        Ok(Self { receiver, address })
+        Ok(Self {
+            receiver,
+            address,
+            accept_task,
+        })
+    }
+}
+
+impl Drop for PreflightListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
     }
 }
 

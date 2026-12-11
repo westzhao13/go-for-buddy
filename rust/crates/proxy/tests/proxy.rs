@@ -265,6 +265,57 @@ async fn model_forwarding_logs_only_safe_request_details() {
 }
 
 #[tokio::test]
+async fn hyper_connection_errors_are_logged_without_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_lines = lines.clone();
+    let config = ProxyConfig::new(
+        address.port(),
+        "https://opencode.ai/inference/go/openai/v1"
+            .parse()
+            .unwrap(),
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(1),
+        "configured-live-key-123456",
+    )
+    .with_log(Arc::new(move |line: &str| {
+        log_lines.lock().unwrap().push(line.to_string());
+    }));
+    let server = tokio::spawn(serve(listener, config));
+    let malformed_value = "connection-error-value-marker";
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {malformed_value}\r\n\r\n",
+        address.port()
+    );
+
+    let _ = send_raw_http(address, request).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("connection error"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Hyper connection error was not logged");
+
+    let combined = lines.lock().unwrap().join("\n");
+    assert!(combined.contains("connection error"));
+    assert!(!combined.contains(malformed_value));
+    assert!(!combined.contains("configured-live-key-123456"));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn health_is_local_for_root_and_health() {
     let (upstream, state) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
@@ -404,6 +455,48 @@ async fn port_in_use_returns_port_in_use_error() {
         error.to_string(),
         format!("端口 {} 已被占用，代理未启动", address.port())
     );
+}
+
+#[tokio::test]
+async fn aborting_serve_releases_listener_port_promptly() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ProxyConfig::new(
+        address.port(),
+        "https://opencode.ai/inference/go/openai/v1"
+            .parse()
+            .unwrap(),
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(1),
+        "test-key-123",
+    );
+    let server = tokio::spawn(serve(listener, config));
+
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        address.port()
+    );
+    let response = send_raw_http(address, request).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let rebound = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected rebind error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("aborting serve must release the listener port promptly");
+    drop(rebound);
 }
 
 #[tokio::test]
@@ -677,6 +770,52 @@ async fn slow_header_preflight_does_not_block_other_connections() {
 }
 
 #[tokio::test]
+async fn preflight_admission_bounds_slow_clients_to_64() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let mut slow_clients = Vec::new();
+    for index in 0..64 {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Slow-{index}:",
+                    proxy.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        slow_clients.push(client);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut queued = TcpStream::connect(proxy).await.unwrap();
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy.port()
+    );
+    queued.write_all(request.as_bytes()).await.unwrap();
+    let mut early_response = Vec::new();
+    let early = tokio::time::timeout(
+        Duration::from_millis(150),
+        queued.read_to_end(&mut early_response),
+    )
+    .await;
+    assert!(
+        early.is_err(),
+        "the 65th preflight was admitted while all 64 slots were occupied"
+    );
+
+    slow_clients[0].write_all(b" active\r\n\r\n").await.unwrap();
+    let response = read_one_http_response(&mut queued).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "queued request was not admitted after capacity became available, got: {response}"
+    );
+}
+
+#[tokio::test]
 async fn request_header_limit_allows_headers_below_limit() {
     let (upstream, _) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
@@ -690,6 +829,34 @@ async fn request_header_limit_allows_headers_below_limit() {
 
     assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
     assert!(!response.contains("bridge_error"));
+}
+
+#[tokio::test]
+async fn request_header_limit_accepts_long_request_line_with_large_headers() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let header_value = format!("near-limit-marker-{}", "a".repeat(60 * 1024));
+    let request_line_prefix = "GET /health?probe=";
+    let request_line_suffix = " HTTP/1.1";
+    let request_line_len = 65_000;
+    let query_len = request_line_len - request_line_prefix.len() - request_line_suffix.len();
+    let request = format!(
+        "{request_line_prefix}{}{request_line_suffix}\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Header-Probe: {header_value}\r\n\r\n",
+        "q".repeat(query_len),
+        proxy.port()
+    );
+    assert!(
+        request.lines().next().unwrap().len() == request_line_len,
+        "test request line must stay below Hyper's 65,534-byte ceiling"
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "long request line plus sub-limit headers must not be rejected as oversized headers, got: {response}"
+    );
+    assert!(response.contains(r#"{"ok":true,"bridge":"opencode-go"}"#));
 }
 
 #[tokio::test]
