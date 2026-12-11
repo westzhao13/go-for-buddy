@@ -4,8 +4,12 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +28,9 @@ pub const SUCCESS_TTL: i64 = 24 * 60 * 60;
 pub const FAILURE_TTL: i64 = 30 * 60;
 
 const MESSAGE_PREFIX_CHARS: usize = 160;
+const CACHE_TEMP_ATTEMPTS: usize = 100;
+
+static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type ProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
@@ -31,6 +38,8 @@ pub type ProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 pub enum ProbeError {
     #[error("invalid probe base URL: {0}")]
     InvalidBaseUrl(#[from] url::ParseError),
+    #[error("probe HTTP client could not be built: {0}")]
+    ClientBuild(#[from] reqwest::Error),
     #[error("probe cache I/O failed: {0}")]
     Io(#[from] io::Error),
     #[error("probe cache JSON failed: {0}")]
@@ -115,7 +124,7 @@ pub struct ProbeClient {
 }
 
 impl ProbeClient {
-    pub fn for_proxy(port: u16, redactor: Redactor) -> Self {
+    pub fn for_proxy(port: u16, redactor: Redactor) -> Result<Self, ProbeError> {
         Self::from_config(ProbeConfig::for_proxy(port), redactor)
     }
 
@@ -123,17 +132,15 @@ impl ProbeClient {
         base_url: impl AsRef<str>,
         redactor: Redactor,
     ) -> Result<Self, ProbeError> {
-        ProbeConfig::from_base_url(base_url).map(|config| Self::from_config(config, redactor))
+        Self::from_config(ProbeConfig::from_base_url(base_url)?, redactor)
     }
 
-    pub fn from_config(config: ProbeConfig, redactor: Redactor) -> Self {
-        Self {
+    pub fn from_config(config: ProbeConfig, redactor: Redactor) -> Result<Self, ProbeError> {
+        Ok(Self {
             config,
-            http: reqwest::Client::builder()
-                .build()
-                .expect("probe HTTP client must build"),
+            http: reqwest::Client::builder().build()?,
             redactor: Arc::new(redactor),
-        }
+        })
     }
 
     pub fn config(&self) -> &ProbeConfig {
@@ -296,16 +303,30 @@ pub struct ProbeCache {
 impl ProbeCache {
     pub fn load(path: impl Into<PathBuf>, redactor: Redactor) -> Self {
         let path = path.into();
-        let mut entries = fs::read(&path)
+        let (mut entries, malformed) = fs::read(&path)
             .ok()
-            .and_then(|data| serde_json::from_slice::<BTreeMap<String, ProbeResult>>(&data).ok())
+            .map(
+                |data| match serde_json::from_slice::<BTreeMap<String, ProbeResult>>(&data) {
+                    Ok(entries) => (entries, false),
+                    Err(_) => (BTreeMap::new(), true),
+                },
+            )
             .unwrap_or_default();
-        let mut changed = false;
+        let mut needs_save = malformed;
         for result in entries.values_mut() {
             let sanitized = sanitize_result(result, &redactor);
             if *result != sanitized {
                 *result = sanitized;
-                changed = true;
+                needs_save = true;
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            if let Ok(metadata) = fs::metadata(&path) {
+                needs_save |= metadata.permissions().mode() & 0o777 != 0o600;
             }
         }
 
@@ -314,7 +335,7 @@ impl ProbeCache {
             entries,
             redactor,
         };
-        if changed {
+        if needs_save {
             let _ = cache.save();
         }
         cache
@@ -362,24 +383,96 @@ impl ProbeCache {
             }
         }
 
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&self.path)?;
-        file.write_all(&data)?;
-        file.flush()?;
-        drop(file);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
-        }
+        let mut temp = TemporaryCacheFile::create(&self.path)?;
+        temp.write_all(&data)?;
+        temp.sync_all()?;
+        temp.commit(&self.path)?;
         Ok(())
+    }
+}
+
+struct TemporaryCacheFile {
+    path: Option<PathBuf>,
+    file: Option<fs::File>,
+}
+
+impl TemporaryCacheFile {
+    fn create(target: &Path) -> io::Result<Self> {
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("probe-cache");
+
+        for _ in 0..CACHE_TEMP_ATTEMPTS {
+            let suffix = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_path = parent.join(format!(".{file_name}.{}.{suffix}.tmp", process::id()));
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+
+            match options.open(&temp_path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path: Some(temp_path),
+                        file: Some(file),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique probe cache temporary file",
+        ))
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.open_file()?.write_all(data)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.open_file()?.sync_all()
+    }
+
+    fn commit(mut self, target: &Path) -> io::Result<()> {
+        drop(self.file.take());
+        let path = self.path.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "probe cache temporary file path is missing",
+            )
+        })?;
+        fs::rename(path, target)?;
+        self.path = None;
+        Ok(())
+    }
+
+    fn open_file(&mut self) -> io::Result<&mut fs::File> {
+        self.file.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "probe cache temporary file handle is missing",
+            )
+        })
+    }
+}
+
+impl Drop for TemporaryCacheFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

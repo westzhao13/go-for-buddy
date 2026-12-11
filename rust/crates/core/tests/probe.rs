@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     fs,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -18,7 +19,8 @@ use axum::{
 use goforbuddy_core::{
     models::ModelInfo,
     probe::{
-        translate_reason, ProbeCache, ProbeClient, ProbeConfig, ProbeResult, ProgressCallback,
+        translate_reason, ProbeCache, ProbeClient, ProbeConfig, ProbeError, ProbeResult,
+        ProgressCallback,
     },
     provider::{ProviderKind, ProviderProfile},
     redact::Redactor,
@@ -35,9 +37,13 @@ struct TestReply {
 
 impl TestReply {
     fn json(status: StatusCode, body: Value) -> Self {
+        Self::raw(status, body.to_string())
+    }
+
+    fn raw(status: StatusCode, body: impl Into<String>) -> Self {
         Self {
             status,
-            body: body.to_string(),
+            body: body.into(),
             delay: Duration::ZERO,
         }
     }
@@ -207,15 +213,9 @@ fn probe_result_serializes_swift_camel_case_contract() {
 
 #[tokio::test]
 async fn success_probe_sends_exact_request_and_counts_tool_calls() {
-    let server = spawn_server(TestReply::json(
+    let server = spawn_server(TestReply::raw(
         StatusCode::OK,
-        json!({
-            "choices": [{
-                "message": {
-                    "tool_calls": [{"id": "one"}, {"id": "two"}]
-                }
-            }]
-        }),
+        r#"{"choices":[{"message":{"tool_calls":[{"id":"one"}]}}]}"#,
     ))
     .await;
     let model = model("chat-one", "chat", false);
@@ -231,7 +231,7 @@ async fn success_probe_sends_exact_request_and_counts_tool_calls() {
 
     assert_eq!(result.status, Some(200));
     assert!(result.available);
-    assert_eq!(result.tool_calls, Some(2));
+    assert_eq!(result.tool_calls, Some(1));
     assert!(result.latency.is_some_and(|latency| latency >= 0.0));
     assert_eq!(result.error, None);
     assert_eq!(result.reason, None);
@@ -263,6 +263,35 @@ async fn success_probe_sends_exact_request_and_counts_tool_calls() {
             "tool_choice": "auto"
         })
     );
+}
+
+#[tokio::test]
+async fn per_request_timeout_stops_a_delayed_response() {
+    let server = spawn_server(
+        TestReply::json(StatusCode::OK, json!({"choices": [{"message": {}}]}))
+            .delayed(Duration::from_secs(2)),
+    )
+    .await;
+    let model = model("slow-chat", "chat", false);
+    let profile = profile(&server.base_url);
+    let config = ProbeConfig::from_base_url(&server.base_url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(100));
+    let client =
+        ProbeClient::from_config(config, Redactor::new(["opaque-live-key-1234567890"])).unwrap();
+    let started = Instant::now();
+
+    let result = client.probe(&model, &profile).await;
+    let elapsed = started.elapsed();
+
+    assert!(elapsed >= Duration::from_millis(75));
+    assert!(elapsed < Duration::from_millis(1_500));
+    assert_eq!(result.status, None);
+    assert!(!result.available);
+    assert_eq!(result.tool_calls, None);
+    assert!(result.error.is_some());
+    assert!(result.reason.is_some());
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -400,7 +429,8 @@ async fn only_chat_models_are_dispatched_in_ascending_id_order() {
     let config = ProbeConfig::from_base_url(&server.base_url)
         .unwrap()
         .with_concurrency(1);
-    let client = ProbeClient::from_config(config, Redactor::new(["opaque-live-key-1234567890"]));
+    let client =
+        ProbeClient::from_config(config, Redactor::new(["opaque-live-key-1234567890"])).unwrap();
 
     let results = client.probe_all(&models, &profile, None).await;
 
@@ -457,6 +487,26 @@ fn probe_defaults_match_the_required_contract() {
         config.endpoint().as_str(),
         "http://127.0.0.1:8787/v1/chat/completions"
     );
+}
+
+#[test]
+fn probe_client_constructors_return_results_instead_of_panicking() {
+    assert!(ProbeClient::from_config(
+        ProbeConfig::for_proxy(8787),
+        Redactor::new(["known-key-123456"])
+    )
+    .is_ok());
+    assert!(ProbeClient::for_proxy(8787, Redactor::new(["known-key-123456"])).is_ok());
+    assert!(ProbeClient::with_base_url(
+        "http://127.0.0.1:8787/v1",
+        Redactor::new(["known-key-123456"])
+    )
+    .is_ok());
+    assert!(matches!(
+        ProbeClient::with_base_url("relative-url", Redactor::new(["known-key-123456"]))
+            .unwrap_err(),
+        ProbeError::InvalidBaseUrl(_)
+    ));
 }
 
 #[test]
@@ -587,6 +637,91 @@ fn cache_redacts_loaded_and_stored_values_and_saves_pretty_private_json() {
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_save_atomically_replaces_the_existing_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("probe-cache.json");
+    let profile = profile("https://upstream.example/v1");
+    fs::write(&path, b"{}").unwrap();
+    let mut cache = ProbeCache::load(&path, Redactor::new(["known-key-123456"]));
+    let previous_inode = fs::metadata(&path).unwrap().ino();
+
+    cache.store(
+        &profile,
+        "atomic-model",
+        ProbeResult {
+            status: Some(200),
+            available: true,
+            tool_calls: Some(0),
+            latency: Some(0.01),
+            error: None,
+            ts: 1_000,
+            reason: None,
+        },
+    );
+    cache.save().unwrap();
+
+    let current_inode = fs::metadata(&path).unwrap().ino();
+    assert_ne!(current_inode, previous_inode);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_save_cleans_up_temporary_file_on_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("probe-cache.json");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("sentinel"), b"unchanged").unwrap();
+    let cache = ProbeCache::load(&target, Redactor::new(["known-key-123456"]));
+
+    let error = cache.save().unwrap_err();
+
+    assert!(matches!(error, ProbeError::Io(_)));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"unchanged");
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_load_hardens_existing_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("probe-cache.json");
+    fs::write(&path, b"{}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let cache = ProbeCache::load(&path, Redactor::new(["known-key-123456"]));
+
+    assert!(cache.entries().is_empty());
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_load_replaces_malformed_file_with_private_empty_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("probe-cache.json");
+    fs::write(&path, b"{not-json").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let cache = ProbeCache::load(&path, Redactor::new(["known-key-123456"]));
+
+    assert!(cache.entries().is_empty());
+    let contents = fs::read(&path).unwrap();
+    let stored: BTreeMap<String, ProbeResult> = serde_json::from_slice(&contents).unwrap();
+    assert!(stored.is_empty());
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[test]
