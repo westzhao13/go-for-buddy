@@ -1,8 +1,10 @@
 use std::{
     fmt,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -20,10 +22,18 @@ use crate::headers::upstream_headers;
 use crate::router::{is_allowed, is_unsafe_path, normalized_path, HEALTH_BODY};
 use crate::stream::body_marks_stream;
 use crate::upstream::upstream_url;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+const PREFLIGHT_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
+const PREFLIGHT_BUFFER_LIMIT: usize =
+    MAX_HEADER_BYTES + MAX_REQUEST_LINE_BYTES + PREFLIGHT_CHUNK_BYTES;
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Callback contract for already-redacted proxy log lines.
 ///
@@ -127,6 +137,13 @@ pub fn router(config: ProxyConfig) -> Router {
         .with_state(state)
 }
 
+pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), ServeError> {
+    let listener = PreflightListener::new(listener)?;
+    axum::serve(listener, router(config))
+        .await
+        .map_err(ServeError::Io)
+}
+
 pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
     let address = SocketAddr::from(([127, 0, 0, 1], config.port));
     let listener = TcpListener::bind(address).await.map_err(|error| {
@@ -137,9 +154,7 @@ pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
         }
     })?;
 
-    axum::serve(listener, router(config))
-        .await
-        .map_err(ServeError::Io)
+    serve(listener, config).await
 }
 
 async fn health(method: Method, uri: Uri) -> Response {
@@ -163,25 +178,241 @@ async fn not_found(uri: Uri) -> Response {
 }
 
 async fn limit_request_headers(request: Request, next: Next) -> Response {
-    let header_bytes = request
-        .headers()
-        .iter()
-        .fold(0usize, |total, (name, value)| {
-            total.saturating_add(
-                name.as_str()
-                    .len()
-                    .saturating_add(value.as_bytes().len())
-                    .saturating_add(4),
-            )
-        });
-    if header_bytes > MAX_HEADER_BYTES {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "request headers exceed 65536 byte limit",
-        );
+    let header_bytes = header_bytes(
+        request
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes())),
+    );
+    if !within_header_limit(header_bytes) {
+        return error_response(StatusCode::BAD_REQUEST, &header_limit_message());
     }
 
     next.run(request).await
+}
+
+pub fn header_bytes<I, N, V>(headers: I) -> usize
+where
+    I: IntoIterator<Item = (N, V)>,
+    N: AsRef<[u8]>,
+    V: AsRef<[u8]>,
+{
+    headers.into_iter().fold(0usize, |total, (name, value)| {
+        total.saturating_add(
+            name.as_ref()
+                .len()
+                .saturating_add(value.as_ref().len())
+                .saturating_add(4),
+        )
+    })
+}
+
+pub fn within_header_limit(header_bytes: usize) -> bool {
+    header_bytes <= MAX_HEADER_BYTES
+}
+
+fn header_limit_message() -> String {
+    format!("request headers exceed {MAX_HEADER_BYTES} byte limit")
+}
+
+struct PrefetchedStream {
+    stream: TcpStream,
+    prefix: Vec<u8>,
+    offset: usize,
+}
+
+impl PrefetchedStream {
+    fn new(stream: TcpStream, prefix: Vec<u8>) -> Self {
+        Self {
+            stream,
+            prefix,
+            offset: 0,
+        }
+    }
+}
+
+impl AsyncRead for PrefetchedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.prefix.len() {
+            if buffer.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let available = &this.prefix[this.offset..];
+            let count = available.len().min(buffer.remaining());
+            buffer.put_slice(&available[..count]);
+            this.offset += count;
+            return Poll::Ready(Ok(()));
+        }
+
+        Pin::new(&mut this.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for PrefetchedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_write(context, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_shutdown(context)
+    }
+}
+
+struct PreflightListener {
+    receiver: mpsc::Receiver<(PrefetchedStream, SocketAddr)>,
+    address: SocketAddr,
+}
+
+impl PreflightListener {
+    fn new(listener: TcpListener) -> Result<Self, ServeError> {
+        let address = listener.local_addr().map_err(ServeError::Io)?;
+        let (sender, receiver) = mpsc::channel(64);
+
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, address)) => {
+                        let sender = sender.clone();
+                        tokio::spawn(async move {
+                            if let Some(stream) = preflight_connection(stream).await {
+                                let _ = sender.send((stream, address)).await;
+                            }
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        });
+
+        Ok(Self { receiver, address })
+    }
+}
+
+impl axum::serve::Listener for PreflightListener {
+    type Io = PrefetchedStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        self.receiver
+            .recv()
+            .await
+            .expect("preflight listener task stopped unexpectedly")
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.address)
+    }
+}
+
+async fn preflight_connection(mut stream: TcpStream) -> Option<PrefetchedStream> {
+    let mut prefix = Vec::with_capacity(PREFLIGHT_CHUNK_BYTES);
+    loop {
+        if let Some(end) = find_header_end(&prefix) {
+            match raw_header_bytes(&prefix[..end]) {
+                Some(bytes) if !within_header_limit(bytes) => {
+                    reject_oversized_headers(stream).await;
+                    return None;
+                }
+                Some(_) | None => return Some(PrefetchedStream::new(stream, prefix)),
+            }
+        }
+
+        if prefix.len() >= PREFLIGHT_BUFFER_LIMIT {
+            reject_oversized_headers(stream).await;
+            return None;
+        }
+
+        let mut chunk = [0u8; PREFLIGHT_CHUNK_BYTES];
+        let read = tokio::time::timeout(PREFLIGHT_TIMEOUT, stream.read(&mut chunk)).await;
+        let count = match read {
+            Ok(Ok(count)) => count,
+            Ok(Err(_)) | Err(_) => return None,
+        };
+        if count == 0 {
+            return None;
+        }
+        prefix.extend_from_slice(&chunk[..count]);
+    }
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4)
+}
+
+fn raw_header_bytes(request_head: &[u8]) -> Option<usize> {
+    let request_line_end = request_head
+        .windows(2)
+        .position(|window| window == b"\r\n")?;
+    let headers_start = request_line_end + 2;
+    let headers_end = request_head.len().checked_sub(2)?;
+    if headers_start > headers_end {
+        return None;
+    }
+
+    let mut total = 0usize;
+    let mut cursor = headers_start;
+    while cursor < headers_end {
+        let line_end = request_head[cursor..headers_end]
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + cursor;
+        let line = &request_head[cursor..line_end];
+        let colon = line.iter().position(|byte| *byte == b':')?;
+        let name = &line[..colon];
+        let value = trim_ascii_whitespace(&line[colon + 1..]);
+        total = total.saturating_add(header_bytes([(name, value)]));
+        cursor = line_end + 2;
+    }
+    Some(total)
+}
+
+fn trim_ascii_whitespace(mut value: &[u8]) -> &[u8] {
+    while matches!(value.first(), Some(b' ' | b'\t')) {
+        value = &value[1..];
+    }
+    while matches!(value.last(), Some(b' ' | b'\t')) {
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
+async fn reject_oversized_headers(mut stream: TcpStream) {
+    let body = bridge_error_body(&header_limit_message());
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.write_all(response.as_bytes()),
+    )
+    .await;
+    let _ = stream.shutdown().await;
+
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut discard = [0u8; PREFLIGHT_CHUNK_BYTES];
+        while stream.read(&mut discard).await.unwrap_or(0) != 0 {}
+    })
+    .await;
 }
 
 async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {
@@ -352,15 +583,19 @@ fn not_found_from_path(path: &str) -> Response {
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
-    let payload = serde_json::json!({
-        "error": {"message": message, "type": "bridge_error"}
-    });
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
-        payload.to_string(),
+        bridge_error_body(message),
     )
         .into_response()
+}
+
+fn bridge_error_body(message: &str) -> String {
+    serde_json::json!({
+        "error": {"message": message, "type": "bridge_error"}
+    })
+    .to_string()
 }
 
 #[cfg(test)]

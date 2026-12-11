@@ -9,7 +9,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use goforbuddy_core::session::session_id_for_body;
-use goforbuddy_proxy::server::{bind_and_serve, router, ProxyConfig, ServeError, MAX_HEADER_BYTES};
+use goforbuddy_proxy::server::{
+    bind_and_serve, header_bytes, serve, within_header_limit, ProxyConfig, ServeError,
+    MAX_HEADER_BYTES,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -149,9 +152,8 @@ async fn spawn_proxy(upstream: SocketAddr) -> SocketAddr {
         Duration::from_secs(600),
         "test-key-123",
     );
-    let app = router(config);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        serve(listener, config).await.unwrap();
     });
     address
 }
@@ -165,10 +167,14 @@ fn client() -> reqwest::Client {
 
 async fn send_raw_http(proxy: SocketAddr, request: String) -> String {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(request.as_bytes()))
+        .await
+        .expect("raw test write timed out");
 
     let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buffer))
+        .await
+        .expect("raw test read timed out");
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
@@ -196,7 +202,7 @@ async fn model_forwarding_logs_only_safe_request_details() {
         log_lines.lock().unwrap().push(line.to_string());
     }));
     tokio::spawn(async move {
-        axum::serve(listener, router(config)).await.unwrap();
+        serve(listener, config).await.unwrap();
     });
 
     let response = client()
@@ -513,6 +519,27 @@ async fn request_header_limit_allows_regular_raw_request() {
 }
 
 #[tokio::test]
+async fn slow_header_preflight_does_not_block_other_connections() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let mut slow_client = TcpStream::connect(proxy).await.unwrap();
+    slow_client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy.port()
+    );
+    let response = tokio::time::timeout(Duration::from_secs(2), send_raw_http(proxy, request))
+        .await
+        .expect("a partial request must not block another connection");
+
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+}
+
+#[tokio::test]
 async fn request_header_limit_allows_headers_below_limit() {
     let (upstream, _) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
@@ -561,7 +588,89 @@ async fn request_header_limit_rejects_oversized_header_without_echo() {
         assert_eq!(payload["error"]["type"], "bridge_error");
         assert_eq!(
             payload["error"]["message"],
-            "request headers exceed 65536 byte limit"
+            format!("request headers exceed {MAX_HEADER_BYTES} byte limit")
         );
     }
+}
+
+#[tokio::test]
+async fn request_header_limit_preempts_hyper_header_count_limit() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let mut headers = String::new();
+    for index in 0..101 {
+        headers.push_str(&format!("X-Probe-{index:03}: {}\r\n", "a".repeat(640)));
+    }
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{headers}\r\n",
+        proxy.port()
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected bridge 400 instead of Hyper 431, got: {response}"
+    );
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing response body: {response}"));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "got head: {head}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+    assert_eq!(
+        payload["error"]["message"],
+        format!("request headers exceed {MAX_HEADER_BYTES} byte limit")
+    );
+}
+
+#[tokio::test]
+async fn request_header_limit_preempts_hyper_buffer_limit() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let marker = "hyper-buffer-limit-marker";
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Huge-Probe: {marker}-{}\r\n\r\n",
+        proxy.port(),
+        "a".repeat(512 * 1024)
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(
+        !response.contains(marker),
+        "oversized header value must not be echoed"
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected bridge 400 instead of Hyper 431, got: {response}"
+    );
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing response body: {response}"));
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+    assert_eq!(
+        payload["error"]["message"],
+        format!("request headers exceed {MAX_HEADER_BYTES} byte limit")
+    );
+}
+
+#[test]
+fn header_size_helper_enforces_exact_request_limit_boundary() {
+    let measure_value = |value_len| header_bytes([("x-test", vec![b'a'; value_len])]);
+    let below = measure_value(MAX_HEADER_BYTES - 11);
+    let at = measure_value(MAX_HEADER_BYTES - 10);
+    let above = measure_value(MAX_HEADER_BYTES - 9);
+
+    assert_eq!(below, MAX_HEADER_BYTES - 1);
+    assert_eq!(at, MAX_HEADER_BYTES);
+    assert_eq!(above, MAX_HEADER_BYTES + 1);
+    assert!(within_header_limit(below));
+    assert!(within_header_limit(at));
+    assert!(!within_header_limit(above));
 }
