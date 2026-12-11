@@ -7,12 +7,15 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
 const TEMP_NAME_ATTEMPTS: usize = 8;
+const RENAME_RETRIES: usize = 3;
+const RENAME_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -61,14 +64,17 @@ impl Settings {
         self.auto_write_work_buddy_config
     }
 
-    /// Sets the auto-write toggle and persists it through an atomic replacement.
+    /// Sets the auto-write toggle only if the atomic replacement succeeds.
     pub fn set_auto_write_work_buddy_config(
         &mut self,
         path: impl AsRef<Path>,
         enabled: bool,
     ) -> Result<(), SettingsError> {
-        self.auto_write_work_buddy_config = enabled;
-        self.save(path)
+        let mut updated = self.clone();
+        updated.auto_write_work_buddy_config = enabled;
+        updated.save(path)?;
+        *self = updated;
+        Ok(())
     }
 
     /// Toggles the auto-write setting and persists it.
@@ -127,22 +133,38 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), SettingsError> {
         }
         drop(file);
 
-        match fs::rename(&temp, path) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                return Err(SettingsError::Io(format!(
-                    "cannot replace {}: {error}",
-                    path.display()
-                )));
-            }
+        if let Err(error) = rename_with_retries(|| fs::rename(&temp, path), thread::sleep) {
+            let _ = fs::remove_file(&temp);
+            return Err(SettingsError::Io(format!(
+                "cannot replace {}: {error}",
+                path.display()
+            )));
         }
+        return Ok(());
     }
 
     Err(SettingsError::Io(format!(
         "cannot create a temporary file for {}",
         path.display()
     )))
+}
+
+fn rename_with_retries(
+    mut rename: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<()> {
+    for attempt in 0..=RENAME_RETRIES {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < RENAME_RETRIES && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                wait(RENAME_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("rename retry loop always returns")
 }
 
 #[cfg(unix)]
@@ -159,4 +181,30 @@ fn open_private(path: &Path) -> io::Result<fs::File> {
 #[cfg(not(unix))]
 fn open_private(path: &Path) -> io::Result<fs::File> {
     OpenOptions::new().create_new(true).write(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn permission_denied_rename_retries_three_times_then_fails() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+
+        let error = rename_with_retries(
+            || {
+                attempts += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            |delay| delays.push(delay),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 4);
+        assert_eq!(delays, vec![Duration::from_millis(50); 3]);
+    }
 }

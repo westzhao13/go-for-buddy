@@ -4,6 +4,20 @@ use goforbuddy_core::settings::{Settings, SettingsError};
 use serde_json::{json, Value};
 
 #[test]
+fn failed_set_does_not_change_the_auto_write_toggle() {
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = directory.path().join("not-a-directory");
+    fs::write(&blocker, b"blocked").unwrap();
+    let path = blocker.join("settings.json");
+    let mut settings = Settings::default();
+
+    let result = settings.set_auto_write_work_buddy_config(path, false);
+
+    assert!(result.is_err());
+    assert!(settings.auto_write_work_buddy_config());
+}
+
+#[test]
 fn default_is_true_and_missing_file_loads_without_writing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.json");
@@ -80,6 +94,21 @@ fn save_atomically_replaces_the_existing_file() {
 
     assert_ne!(fs::metadata(&path).unwrap().ino(), previous_inode);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_save_cleans_up_the_temporary_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("sentinel"), b"unchanged").unwrap();
+    let settings = Settings::default();
+
+    let result = settings.save(&path);
+
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"unchanged");
 }
 
 #[cfg(unix)]

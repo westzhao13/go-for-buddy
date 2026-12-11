@@ -503,11 +503,13 @@ fn installation_gate_requires_at_least_one_existing_candidate() {
 }
 
 #[test]
-fn disabled_auto_write_leaves_workbuddy_untouched() {
+fn disabled_auto_write_does_not_read_or_modify_invalid_workbuddy_config() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("models.json");
-    let original = r#"{"models":[{"id":"foreign","vendor":"Other"}]}"#;
-    write(&path, original);
+    let workbuddy_directory = directory.path().join("WorkBuddy");
+    fs::create_dir(&workbuddy_directory).unwrap();
+    let path = workbuddy_directory.join("models.json");
+    let original = br#"{"models":["#;
+    fs::write(&path, original).unwrap();
     let mut settings = Settings::default();
     settings
         .set_auto_write_work_buddy_config(directory.path().join("settings.json"), false)
@@ -524,8 +526,8 @@ fn disabled_auto_write_leaves_workbuddy_untouched() {
     .unwrap();
 
     assert_eq!(report, None);
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    assert_eq!(backup_count(&path), 0);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(&workbuddy_directory).unwrap().count(), 1);
 }
 
 #[test]
