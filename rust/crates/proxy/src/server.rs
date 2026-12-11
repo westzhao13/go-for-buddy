@@ -703,6 +703,9 @@ async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Respons
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        response
     } else {
         match upstream.bytes().await {
             Ok(payload) => {
@@ -768,6 +771,26 @@ mod tests {
         config.log("Bearer configured-live-key-123456");
 
         assert_eq!(lines.lock().unwrap().as_slice(), ["Bearer <redacted>"]);
+    }
+
+    #[tokio::test]
+    async fn non_stream_relay_does_not_add_connection_close() {
+        let upstream = axum::http::Response::builder()
+            .status(StatusCode::CREATED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::from(r#"{"ok":true}"#))
+            .unwrap()
+            .into();
+
+        let response = relay_response(upstream, false).await;
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert!(response.headers().get(header::CONNECTION).is_none());
+        assert!(response.headers().get(header::CACHE_CONTROL).is_none());
     }
 
     #[tokio::test]

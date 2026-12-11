@@ -215,6 +215,35 @@ async fn read_one_http_response(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
+fn raw_header_values(head: &str, name: &str) -> Vec<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (header_name, value) = line.split_once(':')?;
+            header_name
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_ascii_lowercase())
+        })
+        .collect()
+}
+
+async fn read_raw_http_head(stream: &mut TcpStream) -> (Vec<u8>, usize) {
+    let mut response = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0u8; 1024];
+        let count = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("raw test response head timed out")
+            .expect("raw test response head read failed");
+        assert!(count > 0, "connection closed before a response head");
+        response.extend_from_slice(&chunk[..count]);
+        if let Some(position) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    (response, header_end)
+}
+
 #[tokio::test]
 async fn model_forwarding_logs_only_safe_request_details() {
     let (upstream, state) = spawn_upstream().await;
@@ -575,6 +604,110 @@ async fn streaming_request_is_relayed_incrementally() {
 
     let recorded = state.take();
     assert!(recorded.headers.contains_key("x-opencode-session"));
+}
+
+#[tokio::test]
+async fn streaming_raw_response_sends_connection_close_and_preserves_sse() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "raw stream please"}],
+        "stream": true
+    }))
+    .unwrap();
+    let request_head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        proxy.port(),
+        body.len()
+    );
+    let mut request = request_head.into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(&request))
+        .await
+        .expect("raw streaming request write timed out")
+        .expect("raw streaming request write failed");
+
+    let (mut response, header_end) = read_raw_http_head(&mut stream).await;
+    let head = std::str::from_utf8(&response[..header_end]).unwrap();
+
+    assert!(head.starts_with("HTTP/1.1 200"), "got headers: {head}");
+    assert_eq!(
+        raw_header_values(head, "connection"),
+        ["close"],
+        "got headers: {head}"
+    );
+    assert_eq!(
+        raw_header_values(head, "content-type"),
+        ["text/event-stream"],
+        "got headers: {head}"
+    );
+    assert_eq!(
+        raw_header_values(head, "cache-control"),
+        ["no-cache"],
+        "got headers: {head}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("raw streaming response body timed out")
+        .expect("raw streaming response body read failed");
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.contains("data: one\n\n"),
+        "first streamed chunk missing: {response}"
+    );
+    assert!(
+        response.contains("data: two\n\n"),
+        "second streamed chunk missing: {response}"
+    );
+}
+
+#[tokio::test]
+async fn non_stream_raw_response_keeps_content_length_without_connection_close() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "non-stream please"}],
+        "stream": false
+    }))
+    .unwrap();
+    let request_head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        proxy.port(),
+        body.len()
+    );
+    let mut request = request_head.into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(&request))
+        .await
+        .expect("raw non-stream request write timed out")
+        .expect("raw non-stream request write failed");
+
+    let (response, header_end) = read_raw_http_head(&mut stream).await;
+    let head = std::str::from_utf8(&response[..header_end]).unwrap();
+
+    assert!(head.starts_with("HTTP/1.1 201"), "got headers: {head}");
+    assert_eq!(
+        raw_header_values(head, "connection"),
+        Vec::<String>::new(),
+        "got headers: {head}"
+    );
+    assert_eq!(
+        raw_header_values(head, "content-type"),
+        ["application/json"],
+        "got headers: {head}"
+    );
+    assert_eq!(
+        raw_header_values(head, "content-length"),
+        ["61"],
+        "got headers: {head}"
+    );
 }
 
 #[tokio::test]
