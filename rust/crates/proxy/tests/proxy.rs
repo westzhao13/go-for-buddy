@@ -15,6 +15,7 @@ use goforbuddy_proxy::server::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Debug, Default)]
@@ -328,6 +329,14 @@ async fn spawn_disconnect_upstream() -> (SocketAddr, JoinHandle<bool>) {
         .expect("raw upstream response write timed out")
         .expect("raw upstream response write failed");
 
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let follow_up = "d\r\ndata: after-drop\n\n\r\n";
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            stream.write_all(follow_up.as_bytes()),
+        )
+        .await;
+
         let mut probe = [0u8; 1];
         matches!(
             tokio::time::timeout(Duration::from_secs(2), stream.read(&mut probe)).await,
@@ -335,6 +344,63 @@ async fn spawn_disconnect_upstream() -> (SocketAddr, JoinHandle<bool>) {
         )
     });
     (address, upstream)
+}
+
+async fn spawn_delayed_stream_upstream() -> (SocketAddr, oneshot::Receiver<()>, JoinHandle<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (request_seen_sender, request_seen) = oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("raw upstream accept timed out")
+            .expect("raw upstream accept failed");
+        let (request, header_end) = read_raw_http_head(&mut stream).await;
+        let head = std::str::from_utf8(&request[..header_end]).unwrap();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let request_end = header_end + content_length;
+        if request.len() < request_end {
+            let mut body = vec![0u8; request_end - request.len()];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut body))
+                .await
+                .expect("raw upstream request body timed out")
+                .expect("raw upstream request body read failed");
+        }
+        let _ = request_seen_sender.send(());
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "content-type: text/event-stream\r\n",
+            "cache-control: no-cache\r\n",
+            "transfer-encoding: chunked\r\n",
+            "connection: close\r\n",
+            "\r\n",
+            "d\r\ndata: first\n\n\r\n",
+            "d\r\ndata: second\n\n\r\n"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream.write_all(response.as_bytes()),
+        )
+        .await
+        .expect("raw delayed upstream response write timed out")
+        .expect("raw delayed upstream response write failed");
+
+        let mut probe = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut probe)).await,
+            Ok(Ok(0))
+        )
+    });
+    (address, request_seen, upstream)
 }
 
 #[tokio::test]
@@ -805,6 +871,53 @@ async fn streaming_raw_response_sends_connection_close_and_preserves_sse() {
 }
 
 #[tokio::test]
+async fn client_write_half_close_receives_full_stream() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "half-close stream please"}],
+        "stream": true
+    }))
+    .unwrap();
+    let request_head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        proxy.port(),
+        body.len()
+    );
+    let mut request = request_head.into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(&request))
+        .await
+        .expect("raw half-close request write timed out")
+        .expect("raw half-close request write failed");
+    stream
+        .shutdown()
+        .await
+        .expect("raw half-close shutdown failed");
+
+    let (mut response, header_end) = read_raw_http_head(&mut stream).await;
+    let head = std::str::from_utf8(&response[..header_end]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "got headers: {head}");
+
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("raw half-close response body timed out")
+        .expect("raw half-close response body read failed");
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.contains("data: one\n\n"),
+        "first streamed chunk missing after half-close: {response}"
+    );
+    assert!(
+        response.contains("data: two\n\n"),
+        "second streamed chunk missing after half-close: {response}"
+    );
+}
+
+#[tokio::test]
 async fn client_disconnect_closes_upstream_stream_on_every_retry() {
     for iteration in 0..10 {
         let (upstream, upstream_task) = spawn_disconnect_upstream().await;
@@ -864,6 +977,56 @@ async fn client_disconnect_closes_upstream_stream_on_every_retry() {
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test]
+async fn client_drop_before_upstream_headers_still_cancels_delayed_stream() {
+    let (upstream, request_seen, upstream_task) = spawn_delayed_stream_upstream().await;
+    let (proxy, server) = spawn_proxy_with_options(
+        format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        ),
+        "test-key-123",
+        None,
+    )
+    .await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "drop before headers"}],
+        "stream": true
+    }))
+    .unwrap();
+    let request_head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        proxy.port(),
+        body.len()
+    );
+    let mut request = request_head.into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut downstream = TcpStream::connect(proxy).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), downstream.write_all(&request))
+        .await
+        .expect("raw downstream request write timed out")
+        .expect("raw downstream request write failed");
+    tokio::time::timeout(Duration::from_secs(2), request_seen)
+        .await
+        .expect("upstream did not receive the request before the client dropped")
+        .expect("upstream request observation channel closed");
+    drop(downstream);
+
+    let saw_eof = tokio::time::timeout(Duration::from_secs(3), upstream_task)
+        .await
+        .expect("delayed upstream task timed out")
+        .expect("delayed upstream task panicked");
+    assert!(
+        saw_eof,
+        "upstream did not observe EOF within 2s after the proxy response write failed"
+    );
+
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]

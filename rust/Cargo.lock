@@ -387,6 +387,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "goforbuddy-core",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "reqwest",

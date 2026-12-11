@@ -9,14 +9,13 @@ use std::{
 };
 
 use axum::body::Body;
-use axum::extract::{Extension, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::serve::Listener;
 use axum::Router;
-use futures_util::StreamExt;
 use goforbuddy_core::{redact::Redactor, session::session_id_for_body};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
@@ -29,7 +28,7 @@ use crate::upstream::upstream_url;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -142,20 +141,6 @@ struct AppState {
     client: reqwest::Client,
 }
 
-#[derive(Clone)]
-struct DownstreamDisconnect {
-    disconnected: watch::Receiver<bool>,
-}
-
-impl DownstreamDisconnect {
-    async fn changed(&mut self) {
-        if *self.disconnected.borrow() {
-            return;
-        }
-        let _ = self.disconnected.changed().await;
-    }
-}
-
 pub fn router(config: ProxyConfig) -> Router {
     let client = reqwest::Client::builder()
         .timeout(config.timeout)
@@ -185,8 +170,7 @@ pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), Ser
     let app = router(config);
     loop {
         let (stream, _) = listener.accept().await;
-        let disconnect = stream.downstream_disconnect();
-        let app = app.clone().layer(Extension(disconnect));
+        let app = app.clone();
         let connection_log_config = connection_log_config.clone();
         tokio::spawn(async move {
             let mut builder = http1::Builder::new();
@@ -297,14 +281,11 @@ fn header_limit_message() -> String {
 }
 
 struct PrefetchedStream {
-    reader: Option<OwnedReadHalf>,
+    reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     prefix: Vec<u8>,
     offset: usize,
     remaining_body: usize,
-    disconnect: DownstreamDisconnect,
-    disconnect_sender: watch::Sender<bool>,
-    disconnect_monitor: Option<JoinHandle<()>>,
 }
 
 impl PrefetchedStream {
@@ -313,48 +294,13 @@ impl PrefetchedStream {
         let remaining_body = request_end.saturating_sub(prefix.len());
         prefix.truncate(request_end);
         let (reader, writer) = stream.into_split();
-        let (disconnect_sender, disconnected) = watch::channel(false);
-        let mut stream = Self {
-            reader: Some(reader),
+        Self {
+            reader,
             writer,
             prefix,
             offset: 0,
             remaining_body,
-            disconnect: DownstreamDisconnect { disconnected },
-            disconnect_sender,
-            disconnect_monitor: None,
-        };
-        if remaining_body == 0 {
-            stream.start_disconnect_monitor();
         }
-        stream
-    }
-
-    fn downstream_disconnect(&self) -> DownstreamDisconnect {
-        self.disconnect.clone()
-    }
-
-    fn start_disconnect_monitor(&mut self) {
-        if self.disconnect_monitor.is_some() {
-            return;
-        }
-        let Some(mut reader) = self.reader.take() else {
-            self.disconnect_sender.send_replace(true);
-            return;
-        };
-        let disconnect_sender = self.disconnect_sender.clone();
-        self.disconnect_monitor = Some(tokio::spawn(async move {
-            let mut discard = [0u8; PREFLIGHT_CHUNK_BYTES];
-            loop {
-                match reader.read(&mut discard).await {
-                    Ok(0) | Err(_) => {
-                        disconnect_sender.send_replace(true);
-                        break;
-                    }
-                    Ok(_) => {}
-                }
-            }
-        }));
     }
 }
 
@@ -373,45 +319,24 @@ impl AsyncRead for PrefetchedStream {
             let count = available.len().min(buffer.remaining());
             buffer.put_slice(&available[..count]);
             this.offset += count;
-            if this.offset == this.prefix.len() && this.remaining_body == 0 {
-                this.start_disconnect_monitor();
-            }
             return Poll::Ready(Ok(()));
         }
 
         if this.remaining_body == 0 {
-            this.start_disconnect_monitor();
             return Poll::Ready(Ok(()));
         }
 
-        let Some(reader) = this.reader.as_mut() else {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "request reader is managed by the disconnect monitor",
-            )));
-        };
         let count_limit = this.remaining_body.min(buffer.remaining());
         let mut limited = ReadBuf::new(buffer.initialize_unfilled_to(count_limit));
-        match Pin::new(reader).poll_read(context, &mut limited) {
+        match Pin::new(&mut this.reader).poll_read(context, &mut limited) {
             Poll::Ready(Ok(())) => {
                 let count = limited.filled().len();
                 this.remaining_body -= count;
                 buffer.advance(count);
-                if this.remaining_body == 0 {
-                    this.start_disconnect_monitor();
-                }
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-        }
-    }
-}
-
-impl Drop for PrefetchedStream {
-    fn drop(&mut self) {
-        if let Some(monitor) = self.disconnect_monitor.take() {
-            monitor.abort();
         }
     }
 }
@@ -673,7 +598,7 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
                 "response {request_line} status={status} duration_ms={}",
                 started.elapsed().as_millis()
             ));
-            relay_response(upstream, false, None).await
+            relay_response(upstream, false).await
         }
         Err(error) => {
             state.config.log(&format!(
@@ -688,11 +613,7 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
     }
 }
 
-async fn forward_chat(
-    State(state): State<Arc<AppState>>,
-    disconnect: Option<Extension<DownstreamDisconnect>>,
-    request: Request,
-) -> Response {
+async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     let started = Instant::now();
@@ -717,15 +638,20 @@ async fn forward_chat(
 
     let body = match axum::body::to_bytes(body, state.config.max_body_bytes).await {
         Ok(body) => body,
-        Err(_) => {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "request body exceeds {} byte limit",
-                    state.config.max_body_bytes
-                ),
-            )
-        }
+        Err(error) => match classify_body_collection_error(&error) {
+            BodyCollectionError::TooLarge => {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!(
+                        "request body exceeds {} byte limit",
+                        state.config.max_body_bytes
+                    ),
+                )
+            }
+            BodyCollectionError::ReadFailure => {
+                return error_response(StatusCode::BAD_REQUEST, "request body could not be read")
+            }
+        },
     };
 
     let streaming = body_marks_stream(&body);
@@ -758,12 +684,7 @@ async fn forward_chat(
                 "response {request_line} status={status} duration_ms={}",
                 started.elapsed().as_millis()
             ));
-            relay_response(
-                upstream,
-                streaming,
-                disconnect.map(|Extension(disconnect)| disconnect),
-            )
-            .await
+            relay_response(upstream, streaming).await
         }
         Err(error) => {
             state.config.log(&format!(
@@ -778,11 +699,7 @@ async fn forward_chat(
     }
 }
 
-async fn relay_response(
-    upstream: reqwest::Response,
-    streaming: bool,
-    disconnect: Option<DownstreamDisconnect>,
-) -> Response {
+async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Response {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let default_type = if streaming {
@@ -797,7 +714,7 @@ async fn relay_response(
         .unwrap_or_else(|| HeaderValue::from_static(default_type));
 
     if streaming {
-        let mut response = Response::new(streaming_body(upstream, disconnect));
+        let mut response = Response::new(streaming_body(upstream));
         *response.status_mut() = status;
         response
             .headers_mut()
@@ -827,24 +744,27 @@ async fn relay_response(
     }
 }
 
-fn streaming_body(upstream: reqwest::Response, disconnect: Option<DownstreamDisconnect>) -> Body {
-    let chunks = upstream.bytes_stream();
-    let Some(disconnect) = disconnect else {
-        return Body::from_stream(chunks);
-    };
-    let stream = futures_util::stream::unfold(
-        (chunks, disconnect),
-        |(mut chunks, mut disconnect)| async move {
-            tokio::select! {
-                biased;
-                _ = disconnect.changed() => None,
-                chunk = chunks.next() => {
-                    chunk.map(|chunk| (chunk, (chunks, disconnect)))
-                }
-            }
-        },
-    );
-    Body::from_stream(stream)
+fn streaming_body(upstream: reqwest::Response) -> Body {
+    // TCP read EOF cannot distinguish a write-half close from a full drop.
+    // Cancellation starts when hyper drops this body after a response write fails.
+    Body::from_stream(upstream.bytes_stream())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyCollectionError {
+    TooLarge,
+    ReadFailure,
+}
+
+fn classify_body_collection_error(error: &axum::Error) -> BodyCollectionError {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if current.is::<http_body_util::LengthLimitError>() {
+            return BodyCollectionError::TooLarge;
+        }
+        source = current.source();
+    }
+    BodyCollectionError::ReadFailure
 }
 
 fn not_found_from_path(path: &str) -> Response {
@@ -911,6 +831,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn body_error_classifier_recognizes_length_limit_source() {
+        let error = axum::body::to_bytes(Body::from(vec![0u8; 2]), 1)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            classify_body_collection_error(&error),
+            BodyCollectionError::TooLarge
+        );
+    }
+
+    #[tokio::test]
+    async fn body_error_classifier_rejects_other_read_failures() {
+        let stream = futures_util::stream::iter([Err::<bytes::Bytes, _>(io::Error::other(
+            "raw body transport detail",
+        ))]);
+        let error = axum::body::to_bytes(Body::from_stream(stream), 1024)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            classify_body_collection_error(&error),
+            BodyCollectionError::ReadFailure
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_body_read_failure_returns_generic_400_bridge_error() {
+        let config = ProxyConfig::new(
+            0,
+            "http://127.0.0.1".parse().unwrap(),
+            "test-agent",
+            false,
+            Duration::from_secs(1),
+            "test-key",
+        );
+        let state = Arc::new(AppState {
+            config,
+            client: reqwest::Client::new(),
+        });
+        let stream = futures_util::stream::iter([Err::<bytes::Bytes, _>(io::Error::other(
+            "raw body transport detail",
+        ))]);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .body(Body::from_stream(stream))
+            .unwrap();
+
+        let response = forward_chat(State(state), request).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(!body.contains("raw body transport detail"));
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["error"]["type"], "bridge_error");
+        assert_eq!(
+            payload["error"]["message"],
+            "request body could not be read"
+        );
+    }
+
+    #[tokio::test]
     async fn non_stream_relay_does_not_add_connection_close() {
         let upstream = axum::http::Response::builder()
             .status(StatusCode::CREATED)
@@ -919,7 +905,7 @@ mod tests {
             .unwrap()
             .into();
 
-        let response = relay_response(upstream, false, None).await;
+        let response = relay_response(upstream, false).await;
 
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(
