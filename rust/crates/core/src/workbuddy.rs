@@ -18,6 +18,7 @@ use std::{
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     models::ModelInfo,
@@ -374,15 +375,12 @@ fn make_entry(model: &ModelInfo, profile: &ProviderProfile, port: u16) -> WorkBu
 
 fn short_display_name(name: &str) -> String {
     let suffix = " (Go)";
-    let budget = DISPLAY_NAME_LIMIT - suffix.chars().count();
-    if name.chars().count() <= budget {
+    let budget = DISPLAY_NAME_LIMIT - suffix.graphemes(true).count();
+    if name.graphemes(true).count() <= budget {
         return format!("{name}{suffix}");
     }
 
-    // Rust counts Unicode scalar values, while Swift counts extended grapheme
-    // clusters. Emoji-heavy names may therefore differ by one or two visible
-    // characters; this is acceptable for the MVP.
-    let mut shortened: String = name.chars().take(budget - 1).collect();
+    let mut shortened: String = name.graphemes(true).take(budget - 1).collect();
     shortened.push('…');
     shortened.push_str(suffix);
     shortened

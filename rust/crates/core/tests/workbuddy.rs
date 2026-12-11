@@ -10,6 +10,7 @@ use goforbuddy_core::{
     workbuddy::{WorkBuddyConfig, WorkBuddyError},
 };
 use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 fn profile(id: &str, vendor: &str) -> ProviderProfile {
     ProviderProfile {
@@ -487,6 +488,34 @@ fn preset_display_names_are_capped_at_24_characters() {
     assert_eq!(name.chars().count(), 24);
     assert!(name.ends_with(" (Go)"));
     assert!(name.contains('…'));
+}
+
+#[test]
+fn preset_display_names_cap_extended_graphemes_at_24() {
+    let ascii_prefix = "12345678901234567890123";
+    let split_at_family_boundary = format!("{}👨‍👩‍👧‍👦{}", "a".repeat(17), "bcdef");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    writer(&path)
+        .write(
+            &[
+                model("ascii-prefix", &format!("{ascii_prefix}👨‍👩‍👧‍👦")),
+                model("family-boundary", &split_at_family_boundary),
+            ],
+            &ProviderProfile::opencode_go(),
+            8787,
+        )
+        .unwrap();
+
+    let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let expected = ["123456789012345678… (Go)", "aaaaaaaaaaaaaaaaa👨‍👩‍👧‍👦… (Go)"];
+    for (row, expected) in rows(&document).iter().zip(expected) {
+        let name = row["name"].as_str().unwrap();
+        assert_eq!(name, expected);
+        assert_eq!(name.graphemes(true).count(), 24);
+        assert!(name.ends_with(" (Go)"));
+        assert!(name.contains('…'));
+    }
 }
 
 #[test]

@@ -12,6 +12,7 @@ thiserror.workspace = true
 chrono.workspace = true
 url.workspace = true
 reqwest.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
