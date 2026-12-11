@@ -53,7 +53,7 @@ mod windows {
     impl CredentialGuard {
         fn new(account: String) -> Self {
             Self {
-                store: WindowsCredentialStore::default(),
+                store: WindowsCredentialStore,
                 account,
             }
         }
