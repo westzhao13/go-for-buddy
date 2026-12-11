@@ -65,6 +65,13 @@ fn validation_rejects_upstream_loop() {
     assert!(errors.iter().any(|error| error.contains("proxy itself")));
 }
 
+fn loopback_profile(port: u16) -> ProviderProfile {
+    let mut profile = ProviderProfile::opencode_go();
+    profile.kind = goforbuddy_core::provider::ProviderKind::Custom;
+    profile.upstream_base_url = format!("http://127.0.0.1:{port}/v1");
+    profile
+}
+
 #[test]
 fn validation_rejects_tampered_preset() {
     let mut profile = ProviderProfile::opencode_go();
@@ -76,7 +83,7 @@ fn validation_rejects_tampered_preset() {
 #[test]
 fn store_roundtrips_and_reports_missing_active_provider() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let store = ConfigStore::new(directory.path().to_path_buf());
+    let store = ConfigStore::new(directory.path().to_path_buf(), 8787);
 
     store.save(&[ProviderProfile::opencode_go()]).expect("save");
     let loaded = store.load().expect("reload");
@@ -95,4 +102,35 @@ fn store_roundtrips_and_reports_missing_active_provider() {
     )
     .unwrap();
     assert!(store.active().is_err(), "missing active id must be visible");
+}
+
+#[test]
+fn port_9000_rejects_self_loop_only() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let profile = loopback_profile(9000);
+
+    let same_port = ConfigStore::new(directory.path().to_path_buf(), 9000);
+    let error = same_port
+        .save(std::slice::from_ref(&profile))
+        .expect_err("self-loop must be rejected");
+    assert!(error.to_string().contains("proxy itself"));
+
+    let other_port = ConfigStore::new(directory.path().to_path_buf(), 8787);
+    other_port
+        .save(&[profile])
+        .expect("loopback on another port is allowed");
+}
+
+#[test]
+fn port_8787_allowed_when_running_9000() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let profile = loopback_profile(8787);
+    let store = ConfigStore::new(directory.path().to_path_buf(), 9000);
+
+    store
+        .save(&[profile])
+        .expect("different loopback port is valid");
+    let loaded = store.load().expect("configured port is used on reload");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].upstream_base_url, "http://127.0.0.1:8787/v1");
 }

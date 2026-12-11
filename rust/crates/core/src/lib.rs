@@ -1,6 +1,13 @@
 pub mod config;
 pub mod credentials;
+pub mod logging;
 pub mod models;
+pub mod paths;
+pub mod probe;
 pub mod provider;
+pub mod redact;
 pub mod session;
+pub mod settings;
 pub mod usage;
+pub mod usage_client;
+pub mod workbuddy;

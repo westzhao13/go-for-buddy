@@ -144,11 +144,12 @@ fn is_loopback(host: &str) -> bool {
 
 pub struct ConfigStore {
     directory: PathBuf,
+    port: u16,
 }
 
 impl ConfigStore {
-    pub fn new(directory: PathBuf) -> Self {
-        Self { directory }
+    pub fn new(directory: PathBuf, port: u16) -> Self {
+        Self { directory, port }
     }
 
     pub fn providers_path(&self) -> PathBuf {
@@ -171,7 +172,7 @@ impl ConfigStore {
         let data = fs::read(&path)
             .map_err(|error| ConfigError::Io(format!("cannot read {}: {error}", path.display())))?;
         let providers = parse_providers(&data)?;
-        let errors = validate(&providers, 8787);
+        let errors = validate(&providers, self.port);
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors.join("; ")));
         }
@@ -179,7 +180,7 @@ impl ConfigStore {
     }
 
     pub fn save(&self, providers: &[ProviderProfile]) -> Result<(), ConfigError> {
-        let errors = validate(providers, 8787);
+        let errors = validate(providers, self.port);
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors.join("; ")));
         }
