@@ -59,6 +59,53 @@ fn windows_overrides_win_over_platform_defaults() {
 }
 
 #[test]
+fn windows_data_override_does_not_require_appdata() {
+    let environment = env(&[
+        ("LOCALAPPDATA", r"C:\Users\Test\AppData\Local"),
+        ("USERPROFILE", r"C:\Users\Test"),
+        ("GOFORBUDDY_DATA_DIR", r"D:\Injected\Data"),
+    ]);
+
+    let paths = resolve(true, &environment).unwrap();
+
+    assert_eq!(paths.config_dir, Path::new(r"D:\Injected\Data"));
+    assert_eq!(
+        paths.log_dir,
+        Path::new(r"C:\Users\Test\AppData\Local\GoForBuddy\logs")
+    );
+}
+
+#[test]
+fn windows_log_override_does_not_require_localappdata() {
+    let environment = env(&[
+        ("APPDATA", r"C:\Users\Test\AppData\Roaming"),
+        ("USERPROFILE", r"C:\Users\Test"),
+        ("GOFORBUDDY_LOG_DIR", r"D:\Injected\Logs"),
+    ]);
+
+    let paths = resolve(true, &environment).unwrap();
+
+    assert_eq!(
+        paths.config_dir,
+        Path::new(r"C:\Users\Test\AppData\Roaming\GoForBuddy")
+    );
+    assert_eq!(paths.log_dir, Path::new(r"D:\Injected\Logs"));
+}
+
+#[test]
+fn windows_overrides_still_require_userprofile() {
+    let environment = env(&[
+        ("GOFORBUDDY_DATA_DIR", r"D:\Injected\Data"),
+        ("GOFORBUDDY_LOG_DIR", r"D:\Injected\Logs"),
+    ]);
+
+    assert!(matches!(
+        resolve(true, &environment).unwrap_err(),
+        PathsError::MissingEnvironmentVariable("USERPROFILE")
+    ));
+}
+
+#[test]
 fn missing_overrides_fall_back_to_windows_environment_paths() {
     let environment = env(&[
         ("APPDATA", r"C:\Users\Test\AppData\Roaming"),

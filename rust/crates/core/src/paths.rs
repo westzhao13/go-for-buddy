@@ -32,8 +32,9 @@ impl ResolvedPaths {
 
 /// Resolve application paths for an explicit platform and environment map.
 ///
-/// Windows requires `APPDATA`, `LOCALAPPDATA`, and `USERPROFILE`; non-Windows
-/// requires `HOME`. Blank required values are treated as missing.
+/// Windows requires `USERPROFILE` and whichever of `APPDATA` or
+/// `LOCALAPPDATA` is needed by a non-overridden default; non-Windows requires
+/// `HOME`. Blank required values are treated as missing.
 /// `GOFORBUDDY_DATA_DIR` and `GOFORBUDDY_LOG_DIR` override the platform defaults
 /// on both branches; blank override values are ignored. WorkBuddy's models path
 /// intentionally has no override because its location is still pending Phase 0
@@ -43,17 +44,24 @@ pub fn resolve(
     environment: &BTreeMap<String, String>,
 ) -> Result<ResolvedPaths, PathsError> {
     if is_windows {
-        let appdata = required(environment, "APPDATA")?;
-        let local_appdata = required(environment, "LOCALAPPDATA")?;
+        let config_dir = match overridden(environment, DATA_DIR_OVERRIDE) {
+            Some(path) => path,
+            None => PathBuf::from(format!("{}\\GoForBuddy", required(environment, "APPDATA")?)),
+        };
+        let log_dir = match overridden(environment, LOG_DIR_OVERRIDE) {
+            Some(path) => path,
+            None => PathBuf::from(format!(
+                "{}\\GoForBuddy\\logs",
+                required(environment, "LOCALAPPDATA")?
+            )),
+        };
         let user_profile = required(environment, "USERPROFILE")?;
 
         // Compose these as strings rather than PathBuf::join so a non-Windows
         // host running cross-platform tests preserves the Windows layout.
         Ok(ResolvedPaths {
-            config_dir: overridden(environment, DATA_DIR_OVERRIDE)
-                .unwrap_or_else(|| PathBuf::from(format!("{appdata}\\GoForBuddy"))),
-            log_dir: overridden(environment, LOG_DIR_OVERRIDE)
-                .unwrap_or_else(|| PathBuf::from(format!("{local_appdata}\\GoForBuddy\\logs"))),
+            config_dir,
+            log_dir,
             workbuddy_models_path: PathBuf::from(format!(
                 "{user_profile}\\.workbuddy\\models.json"
             )),

@@ -8,6 +8,7 @@
 //! does not attempt cross-process locking.
 
 use std::{
+    fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -110,10 +111,19 @@ struct WorkBuddyEntry {
     vendor: String,
 }
 
-#[derive(Debug)]
 pub struct WorkBuddyConfig {
     path: PathBuf,
     managed_providers: Vec<ProviderProfile>,
+}
+
+impl fmt::Debug for WorkBuddyConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkBuddyConfig")
+            .field("path", &self.path)
+            .field("managed_provider_count", &self.managed_providers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -66,6 +66,7 @@ pub struct ProxyConfig {
     pub max_body_bytes: usize,
     /// Private so external code cannot bypass `with_log` and `log`.
     log: Option<LogHook>,
+    redactor: Redactor,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -92,15 +93,17 @@ impl ProxyConfig {
         timeout: Duration,
         api_key: impl Into<String>,
     ) -> Self {
+        let api_key = api_key.into();
         Self {
             port,
             upstream_base,
             user_agent: user_agent.into(),
             inject_session_header,
             timeout,
-            api_key: api_key.into(),
+            api_key: api_key.clone(),
             max_body_bytes: MAX_BODY_BYTES,
             log: None,
+            redactor: Redactor::new([api_key]),
         }
     }
 
@@ -121,8 +124,7 @@ impl ProxyConfig {
 
     fn log(&self, message: &str) {
         if let Some(log) = self.log.as_ref() {
-            let redactor = Redactor::new([self.api_key.as_str()]);
-            log(&redactor.redact(message));
+            log(&self.redactor.redact(message));
         }
     }
 }
@@ -154,7 +156,11 @@ pub fn router(config: ProxyConfig) -> Router {
         .route("/v1/models", any(forward_models))
         .route("/v1/chat/completions", any(forward_chat))
         .fallback(not_found)
-        .layer(middleware::from_fn(limit_request_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_request_headers,
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), log_request))
         .with_state(state)
 }
 
@@ -165,24 +171,36 @@ pub fn router(config: ProxyConfig) -> Router {
 /// request. This keeps request framing deterministic while retaining the
 /// preflight JSON error for oversized first heads.
 pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), ServeError> {
-    let mut listener = PreflightListener::new(listener)?;
+    let mut listener = PreflightListener::new(listener, config.clone())?;
     let connection_log_config = config.clone();
     let app = router(config);
+    let mut connections = JoinSet::new();
     loop {
-        let (stream, _) = listener.accept().await;
-        let app = app.clone();
-        let connection_log_config = connection_log_config.clone();
-        tokio::spawn(async move {
-            let mut builder = http1::Builder::new();
-            builder.half_close(true);
-            builder.max_headers(PARSER_MAX_HEADERS);
-            if let Err(error) = builder
-                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
-                .await
-            {
-                connection_log_config.log(&connection_error_log_message(&error));
+        tokio::select! {
+            (stream, _) = listener.accept() => {
+                let app = app.clone();
+                let connection_log_config = connection_log_config.clone();
+                connections.spawn(async move {
+                    let mut builder = http1::Builder::new();
+                    builder.half_close(true);
+                    builder.max_headers(PARSER_MAX_HEADERS);
+                    if let Err(error) = builder
+                        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                        .await
+                    {
+                        connection_log_config.log(&connection_error_log_message(&error));
+                    }
+                });
             }
-        });
+            joined = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    connection_log_config.log(&format!(
+                        "connection task error canceled={}",
+                        error.is_cancelled()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -222,9 +240,9 @@ pub async fn bind_and_serve(config: ProxyConfig) -> Result<(), ServeError> {
     serve(listener, config).await
 }
 
-async fn health(method: Method, uri: Uri) -> Response {
+async fn health(State(state): State<Arc<AppState>>, method: Method, uri: Uri) -> Response {
     if method != Method::GET {
-        return not_found(uri).await;
+        return not_found(State(state), uri).await;
     }
 
     (
@@ -235,14 +253,19 @@ async fn health(method: Method, uri: Uri) -> Response {
         .into_response()
 }
 
-async fn not_found(uri: Uri) -> Response {
+async fn not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     error_response(
+        &state,
         StatusCode::NOT_FOUND,
         &format!("unknown path: {}", normalized_path(uri.path())),
     )
 }
 
-async fn limit_request_headers(request: Request, next: Next) -> Response {
+async fn limit_request_headers(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let header_bytes = header_bytes(
         request
             .headers()
@@ -250,10 +273,23 @@ async fn limit_request_headers(request: Request, next: Next) -> Response {
             .map(|(name, value)| (name.as_str(), value.as_bytes())),
     );
     if !within_header_limit(header_bytes) {
-        return error_response(StatusCode::BAD_REQUEST, &header_limit_message());
+        return error_response(&state, StatusCode::BAD_REQUEST, &header_limit_message());
     }
 
     next.run(request).await
+}
+
+async fn log_request(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let path = normalized_path(request.uri().path()).to_string();
+    let response = next.run(request).await;
+    state.config.log(&format!(
+        "request method={method} path={path} status={} duration_ms={}",
+        response.status().as_u16(),
+        started.elapsed().as_millis()
+    ));
+    response
 }
 
 pub fn header_bytes<I, N, V>(headers: I) -> usize
@@ -369,7 +405,7 @@ struct PreflightListener {
 }
 
 impl PreflightListener {
-    fn new(listener: TcpListener) -> Result<Self, ServeError> {
+    fn new(listener: TcpListener, config: ProxyConfig) -> Result<Self, ServeError> {
         let address = listener.local_addr().map_err(ServeError::Io)?;
         let (sender, receiver) = mpsc::channel(64);
         let capacity = Arc::new(Semaphore::new(PREFLIGHT_MAX_IN_PROGRESS));
@@ -385,9 +421,10 @@ impl PreflightListener {
                 match listener.accept().await {
                     Ok((stream, address)) => {
                         let sender = sender.clone();
+                        let config = config.clone();
                         preflights.spawn(async move {
                             let _permit = permit;
-                            if let Some(stream) = preflight_connection(stream).await {
+                            if let Some(stream) = preflight_connection(stream, config).await {
                                 let _ = sender.send((stream, address)).await;
                             }
                         });
@@ -427,14 +464,16 @@ impl axum::serve::Listener for PreflightListener {
     }
 }
 
-async fn preflight_connection(stream: TcpStream) -> Option<PrefetchedStream> {
-    preflight_connection_with_timeout(stream, PREFLIGHT_TIMEOUT).await
+async fn preflight_connection(stream: TcpStream, config: ProxyConfig) -> Option<PrefetchedStream> {
+    preflight_connection_with_timeout(stream, PREFLIGHT_TIMEOUT, config).await
 }
 
 async fn preflight_connection_with_timeout(
     stream: TcpStream,
     timeout: Duration,
+    config: ProxyConfig,
 ) -> Option<PrefetchedStream> {
+    let started = Instant::now();
     let collection = async move {
         let mut stream = stream;
         let mut prefix = Vec::with_capacity(PREFLIGHT_CHUNK_BYTES);
@@ -442,7 +481,8 @@ async fn preflight_connection_with_timeout(
             if let Some(end) = find_header_end(&prefix) {
                 match raw_header_bytes(&prefix[..end]) {
                     Some(bytes) if !within_header_limit(bytes) => {
-                        reject_oversized_headers(stream).await;
+                        let (method, path) = request_line_summary(&prefix);
+                        reject_oversized_headers(stream, &config, &method, &path, started).await;
                         return None;
                     }
                     Some(_) | None => return Some(PrefetchedStream::new(stream, prefix)),
@@ -450,7 +490,8 @@ async fn preflight_connection_with_timeout(
             }
 
             if prefix.len() >= PREFLIGHT_BUFFER_LIMIT {
-                reject_oversized_headers(stream).await;
+                let (method, path) = request_line_summary(&prefix);
+                reject_oversized_headers(stream, &config, &method, &path, started).await;
                 return None;
             }
 
@@ -553,8 +594,39 @@ fn trim_ascii_whitespace(mut value: &[u8]) -> &[u8] {
     value
 }
 
-async fn reject_oversized_headers(mut stream: TcpStream) {
-    let body = bridge_error_body(&header_limit_message());
+fn request_line_summary(request: &[u8]) -> (String, String) {
+    let request_line_end = request
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .unwrap_or(request.len());
+    let Ok(request_line) = std::str::from_utf8(&request[..request_line_end]) else {
+        return ("<invalid>".to_string(), "<invalid>".to_string());
+    };
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts
+        .next()
+        .filter(|value| Method::from_bytes(value.as_bytes()).is_ok())
+        .unwrap_or("<invalid>")
+        .to_string();
+    let path = parts
+        .next()
+        .and_then(|target| Uri::try_from(target).ok())
+        .map(|uri| normalized_path(uri.path()).to_string())
+        .unwrap_or_else(|| "<invalid>".to_string());
+    (method, path)
+}
+
+async fn reject_oversized_headers(
+    mut stream: TcpStream,
+    config: &ProxyConfig,
+    method: &str,
+    path: &str,
+    started: Instant,
+) {
+    let body = bridge_error_body(
+        &header_limit_message(),
+        &Redactor::new(Vec::<String>::new()),
+    );
     let response = format!(
         "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
@@ -564,6 +636,10 @@ async fn reject_oversized_headers(mut stream: TcpStream) {
         stream.write_all(response.as_bytes()),
     )
     .await;
+    config.log(&format!(
+        "request method={method} path={path} status=400 duration_ms={}",
+        started.elapsed().as_millis()
+    ));
     let _ = stream.shutdown().await;
 
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -576,51 +652,33 @@ async fn reject_oversized_headers(mut stream: TcpStream) {
 async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let path = parts.uri.path();
-    let started = Instant::now();
-    let request_line = format!("{} {}", parts.method, path);
-    state.config.log(&format!("request {request_line}"));
     if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
-        return not_found_from_path(path);
+        return not_found_from_path(&state, path);
     }
     let accept = parts
         .headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
     let Some(url) = upstream_url(path, parts.uri.query(), &state.config.upstream_base) else {
-        return error_response(StatusCode::BAD_GATEWAY, "upstream url invalid");
+        return error_response(&state, StatusCode::BAD_GATEWAY, "upstream url invalid");
     };
     let headers = upstream_headers(&state.config, accept);
 
     match state.client.get(url).headers(headers).send().await {
-        Ok(upstream) => {
-            let status = upstream.status().as_u16();
-            state.config.log(&format!(
-                "response {request_line} status={status} duration_ms={}",
-                started.elapsed().as_millis()
-            ));
-            relay_response(upstream, false).await
-        }
-        Err(error) => {
-            state.config.log(&format!(
-                "upstream error {request_line} reason={error} duration_ms={}",
-                started.elapsed().as_millis()
-            ));
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream connect failed: {error}"),
-            )
-        }
+        Ok(upstream) => relay_response(&state, upstream, false).await,
+        Err(error) => error_response(
+            &state,
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream connect failed: {error}"),
+        ),
     }
 }
 
 async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
-    let started = Instant::now();
-    let request_line = format!("{} {}", parts.method, path);
-    state.config.log(&format!("request {request_line}"));
     if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
-        return not_found_from_path(path);
+        return not_found_from_path(&state, path);
     }
 
     let chunked = parts
@@ -631,6 +689,7 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         .unwrap_or(false);
     if chunked {
         return error_response(
+            &state,
             StatusCode::LENGTH_REQUIRED,
             "Transfer-Encoding: chunked is not supported; send Content-Length",
         );
@@ -641,6 +700,7 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         Err(error) => match classify_body_collection_error(&error) {
             BodyCollectionError::TooLarge => {
                 return error_response(
+                    &state,
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &format!(
                         "request body exceeds {} byte limit",
@@ -649,7 +709,11 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
                 )
             }
             BodyCollectionError::ReadFailure => {
-                return error_response(StatusCode::BAD_REQUEST, "request body could not be read")
+                return error_response(
+                    &state,
+                    StatusCode::BAD_REQUEST,
+                    "request body could not be read",
+                )
             }
         },
     };
@@ -660,7 +724,7 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
     let Some(url) = upstream_url(path, parts.uri.query(), &state.config.upstream_base) else {
-        return error_response(StatusCode::BAD_GATEWAY, "upstream url invalid");
+        return error_response(&state, StatusCode::BAD_GATEWAY, "upstream url invalid");
     };
 
     let mut headers = upstream_headers(&state.config, accept);
@@ -678,28 +742,20 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         .send()
         .await
     {
-        Ok(upstream) => {
-            let status = upstream.status().as_u16();
-            state.config.log(&format!(
-                "response {request_line} status={status} duration_ms={}",
-                started.elapsed().as_millis()
-            ));
-            relay_response(upstream, streaming).await
-        }
-        Err(error) => {
-            state.config.log(&format!(
-                "upstream error {request_line} reason={error} duration_ms={}",
-                started.elapsed().as_millis()
-            ));
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream connect failed: {error}"),
-            )
-        }
+        Ok(upstream) => relay_response(&state, upstream, streaming).await,
+        Err(error) => error_response(
+            &state,
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream connect failed: {error}"),
+        ),
     }
 }
 
-async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Response {
+async fn relay_response(
+    state: &AppState,
+    upstream: reqwest::Response,
+    streaming: bool,
+) -> Response {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let default_type = if streaming {
@@ -737,6 +793,7 @@ async fn relay_response(upstream: reqwest::Response, streaming: bool) -> Respons
                 response
             }
             Err(error) => error_response(
+                state,
                 StatusCode::BAD_GATEWAY,
                 &format!("upstream read failed: {error}"),
             ),
@@ -767,25 +824,26 @@ fn classify_body_collection_error(error: &axum::Error) -> BodyCollectionError {
     BodyCollectionError::ReadFailure
 }
 
-fn not_found_from_path(path: &str) -> Response {
+fn not_found_from_path(state: &AppState, path: &str) -> Response {
     error_response(
+        state,
         StatusCode::NOT_FOUND,
         &format!("unknown path: {}", normalized_path(path)),
     )
 }
 
-fn error_response(status: StatusCode, message: &str) -> Response {
+fn error_response(state: &AppState, status: StatusCode, message: &str) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
-        bridge_error_body(message),
+        bridge_error_body(message, &state.config.redactor),
     )
         .into_response()
 }
 
-fn bridge_error_body(message: &str) -> String {
+fn bridge_error_body(message: &str, redactor: &Redactor) -> String {
     serde_json::json!({
-        "error": {"message": message, "type": "bridge_error"}
+        "error": {"message": redactor.redact(message), "type": "bridge_error"}
     })
     .to_string()
 }
@@ -905,7 +963,19 @@ mod tests {
             .unwrap()
             .into();
 
-        let response = relay_response(upstream, false).await;
+        let config = ProxyConfig::new(
+            0,
+            "http://127.0.0.1".parse().unwrap(),
+            "test-agent",
+            false,
+            Duration::from_secs(1),
+            "test-key",
+        );
+        let state = AppState {
+            config,
+            client: reqwest::Client::new(),
+        };
+        let response = relay_response(&state, upstream, false).await;
 
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(
@@ -922,7 +992,19 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let preflight = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            preflight_connection_with_timeout(stream, Duration::from_millis(100)).await
+            preflight_connection_with_timeout(
+                stream,
+                Duration::from_millis(100),
+                ProxyConfig::new(
+                    0,
+                    "http://127.0.0.1".parse().unwrap(),
+                    "test-agent",
+                    false,
+                    Duration::from_secs(1),
+                    "test-key",
+                ),
+            )
+            .await
         });
         let mut client = TcpStream::connect(address).await.unwrap();
         let writer = tokio::spawn(async move {

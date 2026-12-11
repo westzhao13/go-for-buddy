@@ -8,6 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::StreamExt;
 use goforbuddy_core::session::session_id_for_body;
 use goforbuddy_proxy::server::{
     bind_and_serve, header_bytes, serve, within_header_limit, ProxyConfig, ServeError,
@@ -442,14 +443,148 @@ async fn model_forwarding_logs_only_safe_request_details() {
     assert!(state.take().method.is_some());
     let captured = lines.lock().unwrap().clone();
     let combined = captured.join("\n");
-    assert!(captured.iter().any(|line| line.contains("GET /v1/models")));
-    assert!(captured
+    let request_lines: Vec<_> = captured
         .iter()
-        .any(|line| line.contains("status=200") && line.contains("duration_ms=")));
+        .filter(|line| {
+            line.contains("method=GET")
+                && line.contains("path=/v1/models")
+                && line.contains("status=200")
+        })
+        .collect();
+    assert_eq!(
+        request_lines.len(),
+        1,
+        "forwarded request must have exactly one completion log line"
+    );
+    assert!(request_lines[0].contains("duration_ms="));
     assert!(!combined.contains("configured-live-key-123456"));
     assert!(!combined.contains("client-live-key-123456"));
     assert!(!combined.contains("request-body-marker-123456"));
     assert!(!combined.contains("x-opencode-session"));
+}
+
+#[tokio::test]
+async fn local_404_logs_one_safe_request_line_with_status_and_duration() {
+    let (upstream, _) = spawn_upstream().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_lines = lines.clone();
+    let config = ProxyConfig::new(
+        proxy.port(),
+        format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        )
+        .parse()
+        .unwrap(),
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(10),
+        "configured-live-key-123456",
+    )
+    .with_log(Arc::new(move |line: &str| {
+        log_lines.lock().unwrap().push(line.to_string());
+    }));
+    let server = tokio::spawn(serve(listener, config));
+
+    let response = client()
+        .get(format!(
+            "http://127.0.0.1:{}/v1/missing?api_key=local-error-query-secret",
+            proxy.port()
+        ))
+        .header("Authorization", "Bearer local-error-header-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let log_line = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(line) = lines.lock().unwrap().iter().find(|line| {
+                line.contains("method=GET")
+                    && line.contains("path=/v1/missing")
+                    && line.contains("status=404")
+            }) {
+                break line.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local 404 was not logged");
+
+    assert!(log_line.contains("duration_ms="));
+    let matching_lines = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("method=GET") && line.contains("path=/v1/missing"))
+        .count();
+    assert_eq!(matching_lines, 1, "local error request must be logged once");
+    let combined = lines.lock().unwrap().join("\n");
+    assert!(!combined.contains("local-error-query-secret"));
+    assert!(!combined.contains("local-error-header-secret"));
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn oversized_header_preflight_logs_one_safe_request_line() {
+    let (upstream, _) = spawn_upstream().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_lines = lines.clone();
+    let config = ProxyConfig::new(
+        proxy.port(),
+        format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        )
+        .parse()
+        .unwrap(),
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(10),
+        "configured-live-key-123456",
+    )
+    .with_log(Arc::new(move |line: &str| {
+        log_lines.lock().unwrap().push(line.to_string());
+    }));
+    let server = tokio::spawn(serve(listener, config));
+    let header_marker = "oversized-header-log-marker";
+    let request = format!(
+        "GET /health?api_key=oversized-query-secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Header-Probe: {header_marker}-{}\r\n\r\n",
+        proxy.port(),
+        "a".repeat(MAX_HEADER_BYTES)
+    );
+
+    let response = send_raw_http(proxy, request).await;
+    assert!(response.starts_with("HTTP/1.1 400"), "got: {response}");
+
+    let log_line = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(line) = lines.lock().unwrap().iter().find(|line| {
+                line.contains("method=GET")
+                    && line.contains("path=/health")
+                    && line.contains("status=400")
+            }) {
+                break line.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("oversized header 400 was not logged");
+    assert!(log_line.contains("duration_ms="));
+    let combined = lines.lock().unwrap().join("\n");
+    assert!(!combined.contains("oversized-query-secret"));
+    assert!(!combined.contains(header_marker));
+
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -576,7 +711,7 @@ async fn models_forwarding_preserves_query_and_controlled_headers() {
 }
 
 #[tokio::test]
-async fn known_paths_with_wrong_methods_get_bridge_error_json() {
+async fn known_paths_with_wrong_methods_get_bridge_status_and_non_head_json() {
     let (upstream, state) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
     let client = client();
@@ -607,7 +742,12 @@ async fn known_paths_with_wrong_methods_get_bridge_error_json() {
             response.headers().get("content-type").unwrap(),
             "application/json"
         );
-        if method != Method::HEAD {
+        if method == Method::HEAD {
+            // HEAD responses suppress bodies by protocol; status is the complete
+            // bridge-error contract for this case.
+            let body = response.bytes().await.unwrap();
+            assert!(body.is_empty(), "HEAD bridge error must not include a body");
+        } else {
             let payload: serde_json::Value = response.json().await.unwrap();
             assert_eq!(payload["error"]["type"], "bridge_error");
         }
@@ -685,6 +825,110 @@ async fn aborting_serve_releases_listener_port_promptly() {
     .await
     .expect("aborting serve must release the listener port promptly");
     drop(rebound);
+}
+
+#[tokio::test]
+async fn aborting_serve_closes_active_streaming_upstream_and_releases_port() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream_listener.local_addr().unwrap();
+    let (response_started, response_started_rx) = oneshot::channel();
+    let mut upstream = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "proxy closed before sending the request head");
+            request.extend_from_slice(&chunk[..count]);
+        }
+
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: active\n\n",
+            )
+            .await
+            .unwrap();
+        response_started.send(()).unwrap();
+
+        let saw_eof = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        saw_eof
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ProxyConfig::new(
+        address.port(),
+        format!("http://{upstream_address}/inference/go/openai/v1")
+            .parse()
+            .unwrap(),
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(600),
+        "test-key-123",
+    );
+    let server = tokio::spawn(serve(listener, config));
+
+    let response = client()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            address.port()
+        ))
+        .json(&serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "keep this stream active"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response_started_rx.await.unwrap();
+    let mut response_body = response.bytes_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), response_body.next())
+        .await
+        .expect("proxy did not forward the first streamed chunk")
+        .expect("stream ended before the first chunk")
+        .unwrap();
+    assert_eq!(&first_chunk[..], b"data: active\n\n");
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let upstream_result = tokio::time::timeout(Duration::from_secs(2), &mut upstream).await;
+    match upstream_result {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => panic!("upstream did not observe EOF within 2s after serve abort"),
+        Ok(Err(error)) => panic!("upstream task failed: {error}"),
+        Err(_) => {
+            upstream.abort();
+            panic!("upstream did not observe EOF within 2s after serve abort");
+        }
+    }
+
+    let rebound = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected rebind error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("aborting serve must release the listener port promptly");
+    drop(rebound);
+    drop(response_body);
 }
 
 #[tokio::test]
@@ -1114,6 +1358,7 @@ async fn upstream_authorization_failure_passes_through() {
 #[tokio::test]
 async fn closed_upstream_returns_502_bridge_error_without_api_key() {
     const API_KEY: &str = "configured-live-key-123456";
+    const QUERY_MARKER_SECRET: &str = "query-marker-secret";
 
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_upstream = closed_listener.local_addr().unwrap();
@@ -1130,7 +1375,10 @@ async fn closed_upstream_returns_502_bridge_error_without_api_key() {
     .await;
 
     let response = client()
-        .get(format!("http://127.0.0.1:{}/v1/models", proxy.port()))
+        .get(format!(
+            "http://127.0.0.1:{}/v1/models?api_key={QUERY_MARKER_SECRET}",
+            proxy.port()
+        ))
         .send()
         .await
         .unwrap();
@@ -1146,6 +1394,10 @@ async fn closed_upstream_returns_502_bridge_error_without_api_key() {
     assert!(
         !body.contains(API_KEY),
         "response leaked configured API key"
+    );
+    assert!(
+        !body.contains(QUERY_MARKER_SECRET),
+        "response leaked opaque query value"
     );
 
     server.abort();

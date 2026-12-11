@@ -111,7 +111,7 @@ fn port_9000_rejects_self_loop_only() {
 
     let same_port = ConfigStore::new(directory.path().to_path_buf(), 9000);
     let error = same_port
-        .save(&[profile.clone()])
+        .save(std::slice::from_ref(&profile))
         .expect_err("self-loop must be rejected");
     assert!(error.to_string().contains("proxy itself"));
 

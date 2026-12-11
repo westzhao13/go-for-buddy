@@ -650,3 +650,22 @@ fn generated_output_never_contains_provider_secrets() {
     assert!(!raw.contains("clientAPIKey"));
     assert!(raw.contains("\"apiKey\": \"bridge\""));
 }
+
+#[test]
+fn config_debug_output_redacts_managed_profiles_and_client_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let managed = profile("managed-private-provider", "Private Vendor");
+    let client_api_key = managed.client_api_key.clone();
+    let config = WorkBuddyConfig::new(path, vec![managed]);
+
+    let debug = format!("{config:?}");
+
+    assert!(debug.contains("WorkBuddyConfig"));
+    assert!(!debug.contains("managed-private-provider"));
+    assert!(!debug.contains("Private Vendor"));
+    assert!(!debug.contains("https://example.invalid/v1"));
+    assert!(!debug.contains(&client_api_key));
+    assert!(!debug.contains("client_api_key"));
+    assert!(!debug.contains("clientAPIKey"));
+}

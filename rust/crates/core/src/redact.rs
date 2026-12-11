@@ -4,7 +4,7 @@ use regex::Regex;
 use url::form_urlencoded::byte_serialize;
 
 static BEARER: OnceLock<Regex> = OnceLock::new();
-static BASIC_AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
+static AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
 static CREDENTIAL_FIELD: OnceLock<Regex> = OnceLock::new();
 static JWT: OnceLock<Regex> = OnceLock::new();
 static EMAIL: OnceLock<Regex> = OnceLock::new();
@@ -17,6 +17,7 @@ static API_KEY: OnceLock<Regex> = OnceLock::new();
 /// The list is explicit at construction, so a logger cannot silently choose an
 /// empty secret set. This type never reads the environment or a credential
 /// store; the shell must pass every current credential and provider key.
+#[derive(Clone)]
 pub struct Redactor {
     known_secrets: Vec<String>,
 }
@@ -68,11 +69,16 @@ pub fn redact(text: &str, known_secrets: &[String]) -> String {
         }
     }
 
+    output = authorization()
+        .replace_all(&output, |captures: &regex::Captures<'_>| {
+            match captures.name("scheme") {
+                Some(scheme) => format!("{}{} <redacted>", &captures["prefix"], scheme.as_str()),
+                None => format!("{}<redacted>", &captures["prefix"]),
+            }
+        })
+        .into_owned();
     output = bearer()
         .replace_all(&output, "Bearer <redacted>")
-        .into_owned();
-    output = basic_authorization()
-        .replace_all(&output, "Authorization: Basic <redacted>")
         .into_owned();
     output = credential_field()
         .replace_all(&output, |captures: &regex::Captures<'_>| {
@@ -103,10 +109,12 @@ fn bearer() -> &'static Regex {
     })
 }
 
-fn basic_authorization() -> &'static Regex {
-    BASIC_AUTHORIZATION.get_or_init(|| {
-        Regex::new(r#"(?i)\bAuthorization\s*[:=]\s*Basic\s+[^\s",}]+"#)
-            .expect("basic authorization pattern must compile")
+fn authorization() -> &'static Regex {
+    AUTHORIZATION.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?P<prefix>authorization\s*[:=]\s*)(?:(?P<scheme>[a-z][a-z0-9_-]*)\s+)?[^\s",}]+"#,
+        )
+        .expect("authorization pattern must compile")
     })
 }
 

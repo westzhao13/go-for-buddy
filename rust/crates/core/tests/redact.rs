@@ -78,6 +78,17 @@ fn bearer_and_access_tokens_are_redacted() {
 }
 
 #[test]
+fn opaque_authorization_schemes_are_redacted() {
+    let output = redact(
+        "Authorization: Custom opaque-authorization-value-123456",
+        &[],
+    );
+
+    assert_eq!(output, "Authorization: Custom <redacted>");
+    assert!(!output.contains("opaque-authorization-value-123456"));
+}
+
+#[test]
 fn benign_token_count_is_preserved() {
     assert_eq!(redact("token: 16", &[]), "token: 16");
 }
