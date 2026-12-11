@@ -1,4 +1,10 @@
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    io::ErrorKind,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -6,7 +12,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use goforbuddy_core::session::session_id_for_body;
+use goforbuddy_core::{redact::redact, session::session_id_for_body};
 use url::Url;
 
 use crate::headers::upstream_headers;
@@ -17,7 +23,9 @@ use tokio::net::TcpListener;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+type LogHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub port: u16,
     pub upstream_base: Url,
@@ -25,6 +33,30 @@ pub struct ProxyConfig {
     pub inject_session_header: bool,
     pub timeout: Duration,
     pub api_key: String,
+    pub log: Option<LogHook>,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyConfig")
+            .field("port", &self.port)
+            .field("upstream_base", &self.upstream_base)
+            .field("user_agent", &self.user_agent)
+            .field("inject_session_header", &self.inject_session_header)
+            .field("timeout", &self.timeout)
+            .field("api_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyConfig {
+    fn log(&self, message: &str) {
+        if let Some(log) = self.log.as_ref() {
+            let known_secrets = [self.api_key.clone()];
+            log(&redact(message, &known_secrets));
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +127,9 @@ async fn not_found(uri: Uri) -> Response {
 async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let path = parts.uri.path();
+    let started = Instant::now();
+    let request_line = format!("{} {}", parts.method, path);
+    state.config.log(&format!("request {request_line}"));
     if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
         return not_found_from_path(path);
     }
@@ -108,17 +143,33 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
     let headers = upstream_headers(&state.config, accept);
 
     match state.client.get(url).headers(headers).send().await {
-        Ok(upstream) => relay_response(upstream, false).await,
-        Err(error) => error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream connect failed: {error}"),
-        ),
+        Ok(upstream) => {
+            let status = upstream.status().as_u16();
+            state.config.log(&format!(
+                "response {request_line} status={status} duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+            relay_response(upstream, false).await
+        }
+        Err(error) => {
+            state.config.log(&format!(
+                "upstream error {request_line} reason={error} duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream connect failed: {error}"),
+            )
+        }
     }
 }
 
 async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
+    let started = Instant::now();
+    let request_line = format!("{} {}", parts.method, path);
+    state.config.log(&format!("request {request_line}"));
     if !is_allowed(parts.method.as_str(), path) || is_unsafe_path(path) {
         return not_found_from_path(path);
     }
@@ -170,11 +221,24 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         .send()
         .await
     {
-        Ok(upstream) => relay_response(upstream, streaming).await,
-        Err(error) => error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream connect failed: {error}"),
-        ),
+        Ok(upstream) => {
+            let status = upstream.status().as_u16();
+            state.config.log(&format!(
+                "response {request_line} status={status} duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+            relay_response(upstream, streaming).await
+        }
+        Err(error) => {
+            state.config.log(&format!(
+                "upstream error {request_line} reason={error} duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream connect failed: {error}"),
+            )
+        }
     }
 }
 

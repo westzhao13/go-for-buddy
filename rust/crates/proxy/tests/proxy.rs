@@ -148,6 +148,7 @@ async fn spawn_proxy(upstream: SocketAddr) -> SocketAddr {
         inject_session_header: true,
         timeout: Duration::from_secs(600),
         api_key: "test-key-123".to_string(),
+        log: None,
     };
     let app = router(config);
     tokio::spawn(async move {
@@ -161,6 +162,55 @@ fn client() -> reqwest::Client {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn model_forwarding_logs_only_safe_request_details() {
+    let (upstream, state) = spawn_upstream().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_lines = lines.clone();
+    let config = ProxyConfig {
+        port: proxy.port(),
+        upstream_base: format!(
+            "http://127.0.0.1:{}/inference/go/openai/v1",
+            upstream.port()
+        )
+        .parse()
+        .unwrap(),
+        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
+        inject_session_header: true,
+        timeout: Duration::from_secs(10),
+        api_key: "configured-live-key-123456".to_string(),
+        log: Some(Arc::new(move |line: &str| {
+            log_lines.lock().unwrap().push(line.to_string());
+        })),
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, router(config)).await.unwrap();
+    });
+
+    let response = client()
+        .get(format!("http://127.0.0.1:{}/v1/models", proxy.port()))
+        .header("Authorization", "Bearer client-live-key-123456")
+        .body("request-body-marker-123456")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(state.take().method.is_some());
+    let captured = lines.lock().unwrap().clone();
+    let combined = captured.join("\n");
+    assert!(captured.iter().any(|line| line.contains("GET /v1/models")));
+    assert!(captured
+        .iter()
+        .any(|line| line.contains("status=200") && line.contains("duration_ms=")));
+    assert!(!combined.contains("configured-live-key-123456"));
+    assert!(!combined.contains("client-live-key-123456"));
+    assert!(!combined.contains("request-body-marker-123456"));
+    assert!(!combined.contains("x-opencode-session"));
 }
 
 #[tokio::test]
@@ -291,6 +341,7 @@ async fn port_in_use_returns_port_in_use_error() {
         inject_session_header: true,
         timeout: Duration::from_secs(1),
         api_key: "test-key-123".to_string(),
+        log: None,
     };
 
     let error = bind_and_serve(config).await.unwrap_err();
