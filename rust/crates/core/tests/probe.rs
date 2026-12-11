@@ -26,7 +26,11 @@ use goforbuddy_core::{
     redact::Redactor,
 };
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
 
 #[derive(Clone)]
 struct TestReply {
@@ -292,6 +296,60 @@ async fn per_request_timeout_stops_a_delayed_response() {
     assert!(result.error.is_some());
     assert!(result.reason.is_some());
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn response_body_timeout_is_a_failure_not_a_success() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let base_url = format!("http://127.0.0.1:{}/v1", address.port());
+    let model = model("stalled-body", "chat", false);
+    let profile = profile(&base_url);
+    let config = ProbeConfig::from_base_url(&base_url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(100));
+    let client =
+        ProbeClient::from_config(config, Redactor::new(["opaque-live-key-1234567890"])).unwrap();
+    let started = Instant::now();
+
+    let result = client.probe(&model, &profile).await;
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert!(elapsed >= Duration::from_millis(75));
+    assert!(elapsed < Duration::from_millis(1_500));
+    assert_eq!(result.status, None);
+    assert!(!result.available);
+    assert_eq!(result.tool_calls, None);
+    assert!(result
+        .error
+        .as_deref()
+        .is_some_and(|error| error.to_lowercase().contains("body")));
+    assert!(result
+        .reason
+        .as_deref()
+        .is_some_and(|reason| !reason.contains("HTTP 200")));
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -29,6 +30,8 @@ pub const FAILURE_TTL: i64 = 30 * 60;
 
 const MESSAGE_PREFIX_CHARS: usize = 160;
 const CACHE_TEMP_ATTEMPTS: usize = 100;
+const CACHE_RENAME_RETRIES: usize = 3;
+const CACHE_RENAME_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -176,14 +179,14 @@ impl ProbeClient {
         let (status, message, tool_calls) = match response {
             Ok(response) => {
                 let status = response.status().as_u16();
-                let text = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|error| error.to_string());
-                if status == 200 {
-                    (Some(status), None, Some(tool_call_count(&text)))
-                } else {
-                    (Some(status), error_message(&text), None)
+                match response.text().await {
+                    Ok(text) if status == 200 => (Some(status), None, Some(tool_call_count(&text))),
+                    Ok(text) => (Some(status), error_message(&text), None),
+                    Err(error) => (
+                        None,
+                        Some(format!("failed to read probe response body: {error}")),
+                        None,
+                    ),
                 }
             }
             Err(error) => (None, Some(error.to_string()), None),
@@ -446,15 +449,29 @@ impl TemporaryCacheFile {
 
     fn commit(mut self, target: &Path) -> io::Result<()> {
         drop(self.file.take());
-        let path = self.path.as_ref().ok_or_else(|| {
+        let path = self.path.take().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "probe cache temporary file path is missing",
             )
         })?;
-        fs::rename(path, target)?;
-        self.path = None;
-        Ok(())
+
+        for rename_attempt in 0..=CACHE_RENAME_RETRIES {
+            match fs::rename(&path, target) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if rename_attempt < CACHE_RENAME_RETRIES
+                        && error.kind() == io::ErrorKind::PermissionDenied
+                    {
+                        thread::sleep(CACHE_RENAME_RETRY_DELAY);
+                        continue;
+                    }
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!("rename retry loop always returns")
     }
 
     fn open_file(&mut self) -> io::Result<&mut fs::File> {
