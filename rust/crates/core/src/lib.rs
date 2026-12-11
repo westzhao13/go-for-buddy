@@ -8,4 +8,5 @@ pub mod provider;
 pub mod redact;
 pub mod session;
 pub mod usage;
+pub mod usage_client;
 pub mod workbuddy;
