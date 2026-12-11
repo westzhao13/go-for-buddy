@@ -7,7 +7,11 @@ use std::{
 use goforbuddy_core::{
     models::ModelInfo,
     provider::{ProviderKind, ProviderProfile},
-    workbuddy::{WorkBuddyConfig, WorkBuddyError},
+    settings::Settings,
+    workbuddy::{
+        auto_write_after_proxy_start, is_installed, require_installed, WorkBuddyConfig,
+        WorkBuddyError,
+    },
 };
 use serde_json::{json, Value};
 use unicode_segmentation::UnicodeSegmentation;
@@ -468,6 +472,117 @@ fn restore_on_a_missing_file_reports_missing_config() {
         config.restore().unwrap_err(),
         WorkBuddyError::MissingConfig
     ));
+}
+
+#[test]
+fn installation_gate_requires_at_least_one_existing_candidate() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("WorkBuddy");
+    let second = directory.path().join(".workbuddy");
+    let missing = directory.path().join("missing");
+
+    assert!(!is_installed(std::iter::empty::<PathBuf>()));
+    assert!(!is_installed([missing.clone()]));
+    assert!(matches!(
+        require_installed(std::iter::empty::<PathBuf>()).unwrap_err(),
+        WorkBuddyError::NotInstalled
+    ));
+
+    fs::create_dir(&first).unwrap();
+    assert!(is_installed([first.clone(), second.clone()]));
+
+    fs::create_dir(&second).unwrap();
+    assert!(is_installed([missing.clone(), second.clone()]));
+    assert!(require_installed([missing, second]).is_ok());
+
+    let error = require_installed([directory.path().join("not-installed")]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "未安装 WorkBuddy，代理未启动；请先安装 WorkBuddy"
+    );
+}
+
+#[test]
+fn disabled_auto_write_leaves_workbuddy_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let original = r#"{"models":[{"id":"foreign","vendor":"Other"}]}"#;
+    write(&path, original);
+    let mut settings = Settings::default();
+    settings
+        .set_auto_write_work_buddy_config(directory.path().join("settings.json"), false)
+        .unwrap();
+    let config = writer(&path);
+
+    let report = auto_write_after_proxy_start(
+        &settings,
+        &config,
+        &[model("model-a", "Model A")],
+        &ProviderProfile::opencode_go(),
+        8787,
+    )
+    .unwrap();
+
+    assert_eq!(report, None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(backup_count(&path), 0);
+}
+
+#[test]
+fn enabled_auto_write_then_manual_restore_preserves_foreign_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let foreign = json!({"id": "foreign", "vendor": "Other", "extra": {"kept": true}});
+    write(&path, &json!({"models": [foreign.clone()]}).to_string());
+    let config = writer(&path);
+    let settings = Settings::default();
+
+    let report = auto_write_after_proxy_start(
+        &settings,
+        &config,
+        &[model("model-a", "Model A")],
+        &ProviderProfile::opencode_go(),
+        8787,
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(report.written, 1);
+    assert_eq!(report.preserved, 1);
+    assert!(config.has_managed_entries());
+    assert_eq!(config.restore().unwrap(), 1);
+    let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(document, json!({"models": [foreign]}));
+    assert!(!config.has_managed_entries());
+}
+
+#[test]
+fn enabled_auto_write_retains_empty_models_and_unmanaged_provider_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let config = writer(&path);
+    let settings = Settings::default();
+
+    let empty_error = auto_write_after_proxy_start(
+        &settings,
+        &config,
+        &[],
+        &ProviderProfile::opencode_go(),
+        8787,
+    )
+    .unwrap_err();
+    let unmanaged_error = auto_write_after_proxy_start(
+        &settings,
+        &config,
+        &[model("model-a", "Model A")],
+        &profile("unmanaged", "Unmanaged"),
+        8787,
+    )
+    .unwrap_err();
+
+    assert!(matches!(empty_error, WorkBuddyError::NoAvailableModels));
+    assert!(matches!(unmanaged_error, WorkBuddyError::UnmanagedProvider));
+    assert!(!path.exists());
 }
 
 #[test]

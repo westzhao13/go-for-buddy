@@ -32,6 +32,10 @@ fn windows_paths_use_the_windows_environment() {
         paths.workbuddy_models_path,
         Path::new(r"C:\Users\Test\.workbuddy\models.json")
     );
+    assert_eq!(
+        paths.settings_path(),
+        paths.config_dir.join("settings.json")
+    );
 }
 
 #[test]
@@ -108,6 +112,10 @@ fn non_windows_paths_are_home_based_macos_paths() {
     assert_eq!(
         paths.workbuddy_models_path,
         Path::new("/Users/test/.workbuddy/models.json")
+    );
+    assert_eq!(
+        paths.settings_path(),
+        Path::new("/Users/test/Library/Application Support/GoForBuddy/settings.json")
     );
 }
 

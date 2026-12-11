@@ -23,6 +23,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     models::ModelInfo,
     provider::{ProviderKind, ProviderProfile},
+    settings::Settings,
 };
 
 const DISPLAY_NAME_LIMIT: usize = 24;
@@ -33,6 +34,8 @@ const BACKUP_NAME_ATTEMPTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkBuddyError {
+    #[error("未安装 WorkBuddy，代理未启动；请先安装 WorkBuddy")]
+    NotInstalled,
     #[error("本次没有可用模型，未改动 models.json")]
     NoAvailableModels,
     #[error("WorkBuddy 配置文件结构无效")]
@@ -60,6 +63,30 @@ pub enum WorkBuddyError {
         #[source]
         source: io::Error,
     },
+}
+
+/// Returns whether any shell-supplied WorkBuddy application/config path exists.
+pub fn is_installed<I, P>(candidates: I) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    candidates
+        .into_iter()
+        .any(|candidate| candidate.as_ref().exists())
+}
+
+/// Requires at least one shell-supplied WorkBuddy path to exist.
+pub fn require_installed<I, P>(candidates: I) -> Result<(), WorkBuddyError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    if is_installed(candidates) {
+        Ok(())
+    } else {
+        Err(WorkBuddyError::NotInstalled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +335,24 @@ impl WorkBuddyConfig {
         }
         Err(WorkBuddyError::BackupCollision)
     }
+}
+
+/// Writes WorkBuddy configuration after a successful proxy start when enabled.
+///
+/// Callers must run [`require_installed`] before starting the proxy and before
+/// invoking this helper. This function intentionally does not probe installation.
+pub fn auto_write_after_proxy_start(
+    settings: &Settings,
+    workbuddy: &WorkBuddyConfig,
+    models: &[ModelInfo],
+    profile: &ProviderProfile,
+    port: u16,
+) -> Result<Option<WorkBuddyReport>, WorkBuddyError> {
+    if !settings.auto_write_work_buddy_config() {
+        return Ok(None);
+    }
+
+    workbuddy.write(models, profile, port).map(Some)
 }
 
 fn is_managed(row: &Value, profiles: &[ProviderProfile]) -> bool {

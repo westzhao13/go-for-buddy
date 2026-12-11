@@ -24,6 +24,12 @@ pub struct ResolvedPaths {
     pub workbuddy_models_path: PathBuf,
 }
 
+impl ResolvedPaths {
+    pub fn settings_path(&self) -> PathBuf {
+        self.config_dir.join("settings.json")
+    }
+}
+
 /// Resolve application paths for an explicit platform and environment map.
 ///
 /// Windows requires `APPDATA`, `LOCALAPPDATA`, and `USERPROFILE`; non-Windows

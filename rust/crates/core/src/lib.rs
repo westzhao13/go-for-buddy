@@ -7,6 +7,7 @@ pub mod probe;
 pub mod provider;
 pub mod redact;
 pub mod session;
+pub mod settings;
 pub mod usage;
 pub mod usage_client;
 pub mod workbuddy;
