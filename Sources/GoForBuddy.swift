@@ -19,15 +19,20 @@ enum Log {
     static let maxBytes = 5 * 1024 * 1024
 
     static func ensureDir() {
-        try? FileManager.default.createDirectory(atPath: Const.logDir, withIntermediateDirectories: true)
+        try? PrivateFile.ensureDirectory(Const.logDir)
     }
 
     static func open(_ path: String) -> FileHandle? {
         ensureDir()
         rotateIfNeeded(path)
         if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
+            FileManager.default.createFile(
+                atPath: path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
         }
+        PrivateFile.protect(path)
         guard let handle = FileHandle(forWritingAtPath: path) else { return nil }
         handle.seekToEndOfFile()
         return handle
@@ -36,7 +41,7 @@ enum Log {
     static func write(_ message: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let line = "[\(formatter.string(from: Date()))] \(message)\n"
+        let line = "[\(formatter.string(from: Date()))] \(SensitiveData.redact(message))\n"
         lock.lock()
         defer { lock.unlock() }
         if let handle = open(Const.appLog) {
@@ -44,6 +49,30 @@ enum Log {
             try? handle.close()
         }
         FileHandle.standardError.write(line.data(using: .utf8) ?? Data())
+    }
+
+    /// 就地清洗历史日志（旧版本可能写过明文）。保持 inode 不变，避免正在追加的子进程失联。
+    static func scrub(_ path: String) {
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return }
+        let clean = SensitiveData.redact(text)
+        guard clean != text else {
+            PrivateFile.protect(path)
+            return
+        }
+        guard let handle = FileHandle(forWritingAtPath: path) else { return }
+        handle.truncateFile(atOffset: 0)
+        handle.write(Data(clean.utf8))
+        try? handle.close()
+        PrivateFile.protect(path)
+    }
+
+    static func scrubExisting() {
+        lock.lock()
+        defer { lock.unlock() }
+        for path in [Const.appLog, Const.bridgeLog, Const.appLog + ".1", Const.bridgeLog + ".1"] {
+            scrub(path)
+        }
     }
 
     private static func rotateIfNeeded(_ path: String) {
@@ -54,11 +83,35 @@ enum Log {
         let rotated = path + ".1"
         try? fm.removeItem(atPath: rotated)
         try? fm.moveItem(atPath: path, toPath: rotated)
+        PrivateFile.protect(rotated)
     }
 }
 
 final class ProxyManager {
     private var child: Process?
+
+    static func sanitizedEnvironment(
+        _ environment: [String: String],
+        legacyBridge: Bool = false
+    ) -> [String: String] {
+        var allowed = Set([
+            "HOME", "PATH", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+            "SSL_CERT_FILE", "SSL_CERT_DIR",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "GOFORBUDDY_PORT", "GOFORBUDDY_UPSTREAM_SCHEME",
+            "GOFORBUDDY_UPSTREAM_HOST", "GOFORBUDDY_UPSTREAM_PORT",
+            "GOFORBUDDY_UPSTREAM_BASE",
+        ])
+        if legacyBridge {
+            allowed.formUnion(["PORT", "BIND", "BRIDGE_UA"])
+        }
+        var clean = environment.filter { allowed.contains($0.key) }
+        if legacyBridge, let key = environment["OPENCODE_GO_API_KEY"] {
+            clean["OPENCODE_GO_API_KEY"] = key
+        }
+        return clean
+    }
 
     var healthURL: URL {
         URL(string: "http://127.0.0.1:\(Const.port)/health")!
@@ -132,10 +185,12 @@ final class ProxyManager {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = ["--serve"]
+        _ = CredentialStore.importLegacyIfNeeded()
+        Log.scrubExisting()
         let handle = Log.open(Const.bridgeLog)
         task.standardOutput = handle
         task.standardError = handle
-        task.environment = ProcessInfo.processInfo.environment
+        task.environment = Self.sanitizedEnvironment(ProcessInfo.processInfo.environment)
         do {
             try task.run()
         } catch {
@@ -165,10 +220,14 @@ final class ProxyManager {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         task.arguments = ["python3", Const.bridgeScript]
+        Log.scrubExisting()
         let handle = Log.open(Const.bridgeLog)
         task.standardOutput = handle
         task.standardError = handle
-        task.environment = ProcessInfo.processInfo.environment
+        task.environment = Self.sanitizedEnvironment(
+            ProcessInfo.processInfo.environment,
+            legacyBridge: true
+        )
         do { try task.run() } catch { return "旧桥启动失败：\(error.localizedDescription)" }
         child = task
         for _ in 0..<30 {
@@ -237,6 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let icon = Self.applicationIcon() {
             NSApp.applicationIconImage = icon
         }
+        // 历史日志可能有旧版本写入的明文，启动时后台清洗一次，不阻塞菜单出现。
+        DispatchQueue.global(qos: .utility).async { Log.scrubExisting() }
         if CredentialStore.importLegacyIfNeeded() {
             Log.write("已从环境或 ~/.hermes/.env 导入 OpenCode Go API Key")
         }
@@ -611,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return startServer()
     }
 
-    // MARK: - M2
+    // MARK: - 模型探活与 WorkBuddy 写入
 
     @objc private func configureAPI() {
         if configWindow == nil {
@@ -658,8 +719,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: ConfigStore.providersPath))
     }
 
-    @objc private func runProbe() { runM2(write: false) }
-    @objc private func writeWorkBuddy() { runM2(write: true) }
+    @objc private func runProbe() { runModelWorkflow(write: false) }
+    @objc private func writeWorkBuddy() { runModelWorkflow(write: true) }
 
     private func setBusy(_ flag: Bool) {
         busy = flag
@@ -668,7 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if flag { statusLine.title = "拉取模型中…" }
     }
 
-    private func runM2(write: Bool) {
+    private func runModelWorkflow(write: Bool) {
         guard !busy else { return }
         setBusy(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -691,7 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         todo.append(model)
                     }
                 }
-                Log.write("M2 拉取：全部 \(all.count)，chat \(chat.count)，缓存命中 \(chat.count - todo.count)，待测 \(todo.count)")
+                Log.write("模型清单拉取：全部 \(all.count)，chat \(chat.count)，缓存命中 \(chat.count - todo.count)，待测 \(todo.count)")
 
                 if !todo.isEmpty {
                     let fresh = Catalog.probeAll(models: todo, base: base, profile: profile) {
@@ -708,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 let availableModels = chat.filter { results[$0.id]?.available == true }
                 let lockedModels = chat.filter { results[$0.id]?.available != true }
-                Log.write("M2 结果：可用 \(availableModels.count)，锁定 \(lockedModels.count)")
+                Log.write("探活结果：可用 \(availableModels.count)，锁定 \(lockedModels.count)")
                 for model in lockedModels {
                     Log.write("锁定原因 \(model.id)：\(results[model.id]?.reason ?? "未知")")
                 }
@@ -718,7 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let backup = report.backupPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "无"
                     message = "✓ 已写入 \(report.written) 条，保留其他供应商 \(report.preserved) 条 · 备份 \(backup)"
                     ok = true
-                    Log.write("M2 写入：\(report.path)，写入 \(report.written)，保留 \(report.preserved)，备份 \(backup)")
+                    Log.write("WorkBuddy 写入：\(report.path)，写入 \(report.written)，保留 \(report.preserved)，备份 \(backup)")
                 } else {
                     message = lockedModels.isEmpty
                         ? "✓ 测试完成：\(availableModels.count) 个可用"
@@ -727,7 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } catch {
                 message = "✕ 操作失败：\(error)"
-                Log.write("M2 失败：\(error)")
+                Log.write("模型工作流失败：\(error)")
             }
             DispatchQueue.main.async {
                 self.setBusy(false)

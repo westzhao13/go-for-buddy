@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 enum CredentialStore {
@@ -21,6 +20,11 @@ enum CredentialStore {
 
     static func key(for providerID: String) -> String? {
         try? load().keys[providerID]
+    }
+
+    static func allValues() -> [String] {
+        guard let document = try? load() else { return [] }
+        return Array(document.keys.values)
     }
 
     static func setKey(_ key: String, for providerID: String) throws {
@@ -96,6 +100,8 @@ enum CredentialStore {
         guard FileManager.default.fileExists(atPath: path) else {
             return Document(version: 1, keys: [:])
         }
+        // 历史版本可能留下 0644 的明文凭据文件，读到就顺手收紧。
+        PrivateFile.protect(path)
         guard let data = FileManager.default.contents(atPath: path),
               let document = try? JSONDecoder().decode(Document.self, from: data) else {
             throw ConfigError.invalid("credentials.json 解析失败")
@@ -107,25 +113,11 @@ enum CredentialStore {
     }
 
     private static func writeUnlocked(_ document: Document) throws {
-        let fm = FileManager.default
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(document)
         do {
-            try fm.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(document)
-            let temp = path + ".tmp-\(UUID().uuidString)"
-            guard fm.createFile(atPath: temp,
-                                contents: data,
-                                attributes: [.posixPermissions: 0o600]) else {
-                throw ConfigError.io("无法创建 credentials.json 临时文件")
-            }
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp)
-            guard Darwin.rename(temp, path) == 0 else {
-                try? fm.removeItem(atPath: temp)
-                throw ConfigError.io("无法原子替换 credentials.json")
-            }
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            try PrivateFile.write(data, to: path)
         } catch {
             throw error as? ConfigError ?? .io("保存 credentials.json 失败：\(error.localizedDescription)")
         }

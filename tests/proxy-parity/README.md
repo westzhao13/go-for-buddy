@@ -1,4 +1,4 @@
-# M1 parity fixture
+# Proxy parity fixture
 
 `run_diff.py` compares the built GoForBuddy proxy with the legacy Python bridge at:
 

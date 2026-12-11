@@ -122,7 +122,7 @@ struct ModelInfo {
 
 // MARK: - 探活结果
 
-struct ProbeResult: Codable {
+struct ProbeResult: Codable, Equatable {
     var status: Int?
     var available: Bool
     var toolCalls: Int?
@@ -133,18 +133,15 @@ struct ProbeResult: Codable {
 }
 
 enum ProbeReason {
-    /// 把上游错误翻译成「去哪个设置页开什么」；原文带链接就直接附上
+    /// 把上游错误翻译成可执行建议，但不把账号相关链接写入缓存或日志。
     static func explain(status: Int?, message: String?, model: ModelInfo,
                         profile: ProviderProfile? = nil) -> String? {
-        let text = message ?? ""
+        let text = SensitiveData.redact(message ?? "")
         if status == 200 { return nil }
         if text.contains("RegionError") || (status == 403 && model.limitedRegions) {
             return "地区限制：Console › Settings › Privacy › Regions 打开 Global"
         }
         if status == 400 && text.lowercased().contains("train") {
-            if let link = firstURL(in: text) {
-                return "需授权训练数据端点：打开 \(link)"
-            }
             return "需授权训练数据端点：Console › Settings › Privacy 打开「Allow paid endpoints that train on request data」"
         }
         if status == 401 || status == 403 {
@@ -158,14 +155,6 @@ enum ProbeReason {
             return "HTTP \(status)：\(text.prefix(160))"
         }
         return text.isEmpty ? "请求失败（无错误信息）" : String(text.prefix(160))
-    }
-
-    private static func firstURL(in text: String) -> String? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        let match = detector.firstMatch(in: text, options: [], range: range)
-        guard let url = match?.url else { return nil }
-        return url.absoluteString
     }
 }
 
@@ -184,9 +173,17 @@ struct ProbeCache {
     static func load() -> ProbeCache {
         guard let data = FileManager.default.contents(atPath: path),
               let decoded = try? JSONDecoder().decode([String: ProbeResult].self, from: data) else {
+            PrivateFile.protect(path)
             return ProbeCache(entries: [:])
         }
-        return ProbeCache(entries: decoded)
+        let cleaned = decoded.mapValues(sanitized)
+        if cleaned != decoded {
+            // 只有内容真的变了才重写，避免每次读取都产生磁盘写入。
+            ProbeCache(entries: cleaned).save()
+        } else {
+            PrivateFile.protect(path)
+        }
+        return ProbeCache(entries: cleaned)
     }
 
     static func cacheKey(profile: ProviderProfile, modelID: String) -> String {
@@ -194,7 +191,7 @@ struct ProbeCache {
     }
 
     mutating func store(_ result: ProbeResult, profile: ProviderProfile, modelID: String) {
-        entries[Self.cacheKey(profile: profile, modelID: modelID)] = result
+        entries[Self.cacheKey(profile: profile, modelID: modelID)] = Self.sanitized(result)
     }
 
     func reusable(profile: ProviderProfile, modelID: String, now: Date = Date()) -> ProbeResult? {
@@ -213,11 +210,16 @@ struct ProbeCache {
     }
 
     func save() {
-        let dir = (Self.path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(entries) else { return }
-        try? data.write(to: URL(fileURLWithPath: Self.path), options: .atomic)
+        try? PrivateFile.write(data, to: Self.path)
+    }
+
+    private static func sanitized(_ result: ProbeResult) -> ProbeResult {
+        var clean = result
+        clean.error = result.error.map { SensitiveData.redact($0) }
+        clean.reason = result.reason.map { SensitiveData.redact($0) }
+        return clean
     }
 }

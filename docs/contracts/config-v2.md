@@ -50,7 +50,17 @@ Evidence: `Sources/ProviderValidation.swift`.
 
 - Corrupt or version-mismatched `providers.json` returns an explicit error. The app never silently falls back to the preset list.
 - An `active-provider.json` id that does not exist in the provider list is an explicit error.
-- Saving writes atomically and keeps a timestamped `providers.json.bak-*` backup. Evidence: `Sources/ConfigStore.swift:104-125`.
+- Saving writes atomically and keeps a timestamped `providers.json.bak-*` backup. Evidence: `Sources/ConfigStore.swift:126-152`.
+- The backup is redacted before it is written, and loading re-redacts any pre-existing backup. Evidence: `Sources/ConfigStore.swift:217-240`.
+
+## Local File Hygiene
+
+- Every file this app writes (`providers.json`, `active-provider.json`, `probe-cache.json`, backups, `credentials.json`, logs) is created as `0600`; directories it owns are `0700`. Evidence: `Sources/PrivateFile.swift`.
+- Writes go through "create a `0600` temp file, then `rename`", so a file is never briefly world-readable.
+- Existing files from older versions are tightened on load instead of being rewritten.
+- `probe-cache.json` entries are redacted on load and on store; account console links and workspace ids are never persisted.
+- Log lines, CLI output, probe reasons, and proxy error payloads pass through `SensitiveData.redact`. Evidence: `Sources/SensitiveData.swift`.
+- Directories owned by other apps (`~/.workbuddy`) are never chmod-ed; only the files this app writes there are `0600`.
 
 ## Credentials
 
@@ -58,3 +68,4 @@ Evidence: `Sources/ProviderValidation.swift`.
 - Keys are trimmed; an empty input deletes the stored key.
 - Tests use an in-memory backend; no plaintext key file is written on Windows.
 - `providers.json` and WorkBuddy output never contain the real key.
+- On macOS the key lives only in `~/Library/Application Support/GoForBuddy/credentials.json` (`0600`); it is never passed to child processes except the deprecated Python bridge, which requires `OPENCODE_GO_API_KEY` in its environment.

@@ -489,7 +489,9 @@ final class ProxyServer {
     // MARK: - Responses
 
     private func sendError(_ connection: NWConnection, status: Int, message: String) {
-        let payload: [String: Any] = ["error": ["message": message, "type": "bridge_error"]]
+        let payload: [String: Any] = [
+            "error": ["message": SensitiveData.redact(message), "type": "bridge_error"],
+        ]
         let body = Data(PyJSON.dump(payload).utf8)
         send(connection, status: status, contentType: "application/json", body: body)
     }
@@ -608,7 +610,9 @@ final class StreamRelay: NSObject, URLSessionDataDelegate {
         if let error = error, !headerSent {
             let payload: [String: Any] = [
                 "error": [
-                    "message": "upstream connect failed: \(error.localizedDescription)",
+                    "message": SensitiveData.redact(
+                        "upstream connect failed: \(error.localizedDescription)"
+                    ),
                     "type": "bridge_error",
                 ],
             ]

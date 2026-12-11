@@ -5,11 +5,13 @@ import Foundation
 struct UnitTests {
     static func main() {
         ConfigStoreTests.run()
+        PathsMigrationTests.run()
         CredentialStoreTests.run()
         HTTPParseTests.run()
         ProxyRoutingTests.run()
         StreamDetectTests.run()
         ProbeCacheTests.run()
+        SensitiveDataTests.run()
         WorkBuddyAdapterTests.run()
         StatusIconTests.run()
         UsageClientTests.run()

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 // Python 兼容的 JSON 序列化 + session 派生（与 bridge.py 54-63 行逐字节对齐）。
-// 共享给代理、对拍测试和 M2 使用，避免出现两份实现。
+// 共享给代理、对拍测试和模型工作流使用，避免出现两份实现。
 
 enum PyJSON {
     static func sortKey(_ a: String, _ b: String) -> Bool {

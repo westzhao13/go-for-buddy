@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1 L0/L1 对拍执行器：同一批请求打 Python 桥与 Swift 代理（都指向 mock 上游），
+"""代理 L0/L1 对拍执行器：同一批请求打 Python 桥与 Swift 代理（都指向 mock 上游），
 逐条比较「发出去的请求」和「回给客户端的内容」。"""
 import base64
 import json
@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-WORK = os.path.join(ROOT, "tests", "m1", ".build")
+WORK = os.path.join(ROOT, "tests", "proxy-parity", ".build")
 SWIFT = os.path.join(ROOT, "build", "GoForBuddy.app", "Contents", "MacOS", "GoForBuddy")
 
 MOCK_PY_PORT = 8801
@@ -88,13 +88,13 @@ def main():
     procs = []
 
     try:
-        procs.append(start([sys.executable, os.path.join(ROOT, "tests/m1/mock_upstream.py"),
+        procs.append(start([sys.executable, os.path.join(ROOT, "tests/proxy-parity/mock_upstream.py"),
                             "--port", str(MOCK_PY_PORT), "--record", rec_py,
                             "--delay", "0.05"], log=os.path.join(WORK, "mock_py.log")))
-        procs.append(start([sys.executable, os.path.join(ROOT, "tests/m1/mock_upstream.py"),
+        procs.append(start([sys.executable, os.path.join(ROOT, "tests/proxy-parity/mock_upstream.py"),
                             "--port", str(MOCK_SW_PORT), "--record", rec_sw,
                             "--delay", "0.05"], log=os.path.join(WORK, "mock_sw.log")))
-        procs.append(start([sys.executable, os.path.join(ROOT, "tests/m1/bridge_wrapper.py"),
+        procs.append(start([sys.executable, os.path.join(ROOT, "tests/proxy-parity/bridge_wrapper.py"),
                             "--port", str(BRIDGE_PORT), "--mock-port", str(MOCK_PY_PORT),
                             "--mock-base", "/mock"], log=os.path.join(WORK, "bridge.log")))
         swift_env = {

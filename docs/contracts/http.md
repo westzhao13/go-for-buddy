@@ -41,7 +41,7 @@ URL joining: strip the request's `/v1` prefix, then append the remainder to the 
 | `x-opencode-session` | POST + preset provider only. Value from the session contract. GET never carries it. |
 | All other client headers | Dropped. |
 
-Evidence: `Sources/ProxyServer.swift:452-478`, `Sources/M2Support.swift:64`.
+Evidence: `Sources/ProxyServer.swift:452-478`, `Sources/ProviderModels.swift:64`.
 
 ## Streaming
 

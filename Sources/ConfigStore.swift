@@ -53,10 +53,11 @@ enum ConfigStore {
     static func load() -> Result<[ProviderProfile], ConfigError> {
         Paths.migrateIfNeeded()
         do {
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            try PrivateFile.ensureDirectory(directory)
         } catch {
             return .failure(.io("无法创建配置目录：\(error.localizedDescription)"))
         }
+        hardenExistingFiles()
 
         guard FileManager.default.fileExists(atPath: providersPath) else {
             do {
@@ -101,12 +102,14 @@ enum ConfigStore {
                         customModels: profile.customModels
                     )
                 }
-                try save(migrated)
                 for profile in legacy where profile.id != ProviderProfile.opencodeGo.id {
                     if isPlausibleLegacyKey(profile.apiKeyPlaceholder) {
                         try? CredentialStore.setKey(profile.apiKeyPlaceholder, for: profile.id)
                     }
                 }
+                try writeMigrationBackup(legacy)
+                try save(migrated, preserveExisting: false)
+                hardenExistingFiles()
                 return .success(migrated)
             } catch {
                 return .failure(error as? ConfigError ?? .io("v1 配置迁移失败：\(error.localizedDescription)"))
@@ -117,6 +120,10 @@ enum ConfigStore {
     }
 
     static func save(_ list: [ProviderProfile]) throws {
+        try save(list, preserveExisting: true)
+    }
+
+    private static func save(_ list: [ProviderProfile], preserveExisting: Bool) throws {
         let errors = ProviderValidation.validate(list, port: UInt16(clamping: Const.port))
         guard errors.isEmpty else {
             throw ConfigError.invalid(errors.joined(separator: "；"))
@@ -124,16 +131,19 @@ enum ConfigStore {
 
         let fm = FileManager.default
         do {
-            try fm.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: providersPath) {
+            try PrivateFile.ensureDirectory(directory)
+            if preserveExisting, fm.fileExists(atPath: providersPath) {
                 let backup = providersPath + ".bak-" + timestamp()
-                try? fm.copyItem(atPath: providersPath, toPath: backup)
+                guard let existing = fm.contents(atPath: providersPath) else {
+                    throw ConfigError.io("无法读取现有 providers.json")
+                }
+                // 备份同样按敏感数据处理：先脱敏再落盘，避免手改过的配置把密钥带进备份。
+                try? PrivateFile.write(redactedCopy(of: existing), to: backup)
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(Document(version: 2, providers: list))
-            try data.write(to: URL(fileURLWithPath: providersPath), options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: providersPath)
+            try PrivateFile.write(data, to: providersPath)
             remember(list)
         } catch {
             throw ConfigError.io("保存 providers.json 失败：\(error.localizedDescription)")
@@ -157,8 +167,7 @@ enum ConfigStore {
         }
         let data = try JSONSerialization.data(withJSONObject: ["id": id], options: [.prettyPrinted, .sortedKeys])
         do {
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            try data.write(to: URL(fileURLWithPath: activePath), options: .atomic)
+            try PrivateFile.write(data, to: activePath)
         } catch {
             throw ConfigError.io("保存 active-provider.json 失败：\(error.localizedDescription)")
         }
@@ -190,6 +199,43 @@ enum ConfigStore {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty, key != "bridge" else { return false }
         return !key.contains("替换") && !key.contains("your-key") && !key.contains("placeholder")
+    }
+
+    private static func writeMigrationBackup(_ legacy: [LegacyProfile]) throws {
+        let sanitized = legacy.map { profile -> LegacyProfile in
+            var clean = profile
+            clean.apiKeyPlaceholder = "bridge"
+            return clean
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(sanitized)
+        let backup = providersPath + ".bak-" + timestamp()
+        try PrivateFile.write(data, to: backup)
+    }
+
+    private static func redactedCopy(of data: Data) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        return Data(SensitiveData.redact(text).utf8)
+    }
+
+    private static func hardenExistingFiles() {
+        let fileManager = FileManager.default
+        PrivateFile.protect(providersPath)
+        PrivateFile.protect(activePath)
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory) else { return }
+        for name in names where name.hasPrefix("providers.json.bak-") {
+            let path = directory + "/" + name
+            if let data = fileManager.contents(atPath: path),
+               let text = String(data: data, encoding: .utf8) {
+                let redacted = SensitiveData.redact(text)
+                if redacted != text {
+                    try? PrivateFile.write(Data(redacted.utf8), to: path)
+                    continue
+                }
+            }
+            PrivateFile.protect(path)
+        }
     }
 
     static func timestamp() -> String {

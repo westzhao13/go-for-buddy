@@ -284,8 +284,6 @@ struct WorkBuddyAdapter {
         guard !models.isEmpty else { throw WorkBuddyError.noAvailableModels }
 
         let fm = FileManager.default
-        let directory = (configPath as NSString).deletingLastPathComponent
-        try fm.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let parts = try partitionExisting(profile: profile)
         let backupPath = try backupIfNeeded(fileManager: fm)
 
@@ -298,23 +296,8 @@ struct WorkBuddyAdapter {
             options: [.prettyPrinted, .sortedKeys]
         )
 
-        let temp = configPath + ".tmp-\(UUID().uuidString)"
-        try data.write(to: URL(fileURLWithPath: temp), options: .atomic)
-        do {
-            if fm.fileExists(atPath: configPath) {
-                _ = try fm.replaceItemAt(
-                    URL(fileURLWithPath: configPath),
-                    withItemAt: URL(fileURLWithPath: temp),
-                    backupItemName: nil,
-                    options: []
-                )
-            } else {
-                try fm.moveItem(atPath: temp, toPath: configPath)
-            }
-        } catch {
-            try? fm.removeItem(atPath: temp)
-            throw error
-        }
+        // models.json 属于 WorkBuddy 的目录：只收紧文件本身（0600），不改第三方目录权限。
+        try PrivateFile.write(data, to: configPath, hardenDirectory: false)
 
         guard let check = fm.contents(atPath: configPath),
               let parsed = try? JSONSerialization.jsonObject(with: check) else {
@@ -344,7 +327,10 @@ struct WorkBuddyAdapter {
             backup = directory + "/" + builder + "-\(suffix)"
             suffix += 1
         }
-        try fm.copyItem(atPath: configPath, toPath: backup)
+        guard let existing = fm.contents(atPath: configPath) else {
+            throw WorkBuddyError.invalidFile
+        }
+        try PrivateFile.write(existing, to: backup, hardenDirectory: false)
         trimBackups(fileManager: fm, directory: directory, prefix: name + ".bak-")
         return backup
     }
@@ -358,25 +344,25 @@ struct WorkBuddyAdapter {
     }
 }
 
-// MARK: - CLI
+// MARK: - 模型工作流命令行入口
 
-struct M2CLI {
+struct ModelCLI {
     static func run(modelsOnly: Bool, write: Bool) -> Int32 {
         do {
             let profile = try ConfigStore.active().get()
             let catalog = Catalog(profile: profile)
             guard let base = catalog.baseURL else {
-                print("本地代理地址无效")
+                SensitiveData.print("本地代理地址无效")
                 return 2
             }
             let all = try catalog.fetchModels()
             let chat = all.filter { $0.type == "chat" }.sorted { $0.id < $1.id }
-            print("模型总数 \(all.count) · chat \(chat.count) · 供应商 \(profile.name)")
+            SensitiveData.print("模型总数 \(all.count) · chat \(chat.count) · 供应商 \(profile.name)")
 
             if modelsOnly {
                 for model in chat {
                     let quota = model.quotaUSD.map { "$\($0)" } ?? "-"
-                    print("\(model.id)\t\(model.name)\tctx=\(model.context)\tvision=\(model.vision)\ttools=\(model.tools)\tquota=\(quota)")
+                    SensitiveData.print("\(model.id)\t\(model.name)\tctx=\(model.context)\tvision=\(model.vision)\ttools=\(model.tools)\tquota=\(quota)")
                 }
                 return 0
             }
@@ -391,7 +377,7 @@ struct M2CLI {
                     todo.append(model)
                 }
             }
-            print("缓存命中 \(chat.count - todo.count) · 需要实测 \(todo.count)")
+            SensitiveData.print("缓存命中 \(chat.count - todo.count) · 需要实测 \(todo.count)")
 
             if !todo.isEmpty {
                 var lastPrint = 0
@@ -399,7 +385,7 @@ struct M2CLI {
                     done, total in
                     if done == total || done - lastPrint >= 5 {
                         lastPrint = done
-                        FileHandle.standardError.write(Data("  测试 \(done)/\(total)\n".utf8))
+                        SensitiveData.writeError("  测试 \(done)/\(total)")
                     }
                 }
                 for (id, result) in fresh {
@@ -414,18 +400,18 @@ struct M2CLI {
             for model in chat {
                 let result = results[model.id]
                 let state = result?.available == true ? "可用" : "锁定"
-                print("\(state)\t\(model.id)\t\(result?.reason ?? "")")
+                SensitiveData.print("\(state)\t\(model.id)\t\(result?.reason ?? "")")
             }
-            print("汇总：可用 \(available.count) / 锁定 \(locked.count)")
+            SensitiveData.print("汇总：可用 \(available.count) / 锁定 \(locked.count)")
 
             if write {
                 let report = try WorkBuddyAdapter.write(models: available, profile: profile)
-                print("已写入 \(report.written) 条 · 保留其他供应商 \(report.preserved) 条 → \(report.path)")
-                print("备份：\(report.backupPath ?? "无")")
+                SensitiveData.print("已写入 \(report.written) 条 · 保留其他供应商 \(report.preserved) 条 → \(report.path)")
+                SensitiveData.print("备份：\(report.backupPath ?? "无")")
             }
             return 0
         } catch {
-            print("失败：\(error)")
+            SensitiveData.print("失败：\(error)")
             return 1
         }
     }

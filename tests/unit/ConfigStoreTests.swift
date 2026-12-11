@@ -7,6 +7,10 @@ enum ConfigStoreTests {
         testEmptyProvidersAreRepresentable()
         testMissingActiveProviderIsVisible()
         testValidationRejectsDuplicateAndSelfLoop()
+        testLegacyMigrationDoesNotBackUpSecret()
+        testLoadHardensExistingFilesAndBackups()
+        testActiveProviderWriteIsOwnerReadableOnly()
+        testSaveBackupIsRedacted()
     }
 
     private static func withTempDirectory(_ body: (String) throws -> Void) {
@@ -100,6 +104,119 @@ enum ConfigStoreTests {
                 Assert.failures.append("不存在的激活项不应静默成功")
             case .failure:
                 break
+            }
+        }
+    }
+
+    private static func testLegacyMigrationDoesNotBackUpSecret() {
+        withTempDirectory { directory in
+            let secret = "opaque-legacy-key-1234567890"
+            let legacy = """
+            [
+              {
+                "id": "custom-1",
+                "name": "Custom",
+                "baseURL": "https://api.example.com/v1",
+                "vendor": "Custom",
+                "apiKeyPlaceholder": "\(secret)"
+              }
+            ]
+            """
+            try legacy.write(toFile: directory + "/providers.json", atomically: true, encoding: .utf8)
+            _ = ConfigStore.load()
+
+            Assert.eq(CredentialStore.key(for: "custom-1"), secret, "v1 真实密钥迁入凭据存储")
+            let providers = try! String(contentsOfFile: directory + "/providers.json", encoding: .utf8)
+            Assert.isFalse(providers.contains(secret), "v2 配置不得保留真实密钥")
+            let backups = try! FileManager.default.contentsOfDirectory(atPath: directory)
+                .filter { $0.hasPrefix("providers.json.bak-") }
+            Assert.eq(backups.count, 1, "v1 迁移保留一份脱敏备份")
+            for backup in backups {
+                let contents = try! String(
+                    contentsOfFile: directory + "/" + backup,
+                    encoding: .utf8
+                )
+                Assert.isFalse(contents.contains(secret), "v1 迁移备份不得保留真实密钥")
+            }
+        }
+    }
+
+    private static func testLoadHardensExistingFilesAndBackups() {
+        withTempDirectory { directory in
+            let secret = "opaque-existing-key-1234567890"
+            try! ConfigStore.save([.opencodeGo])
+            try! #"{"id":"opencode-go"}"#.write(
+                toFile: directory + "/active-provider.json",
+                atomically: true,
+                encoding: .utf8
+            )
+            try! CredentialStore.setKey(secret, for: "custom-provider")
+            let backup = directory + "/providers.json.bak-existing"
+            try! "legacy \(secret)".write(toFile: backup, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes(
+                [.posixPermissions: 0o644],
+                ofItemAtPath: ConfigStore.providersPath
+            )
+            try! FileManager.default.setAttributes(
+                [.posixPermissions: 0o644],
+                ofItemAtPath: ConfigStore.activePath
+            )
+            try! FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: backup)
+
+            _ = ConfigStore.active()
+
+            for path in [ConfigStore.providersPath, ConfigStore.activePath, backup] {
+                let attributes = try! FileManager.default.attributesOfItem(atPath: path)
+                let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+                Assert.eq(permissions & 0o777, 0o600, "已有配置文件应自动收紧权限：\(path)")
+            }
+            let contents = try! String(contentsOfFile: backup, encoding: .utf8)
+            Assert.isFalse(contents.contains(secret), "已有配置备份中的已知凭据应被擦除")
+        }
+    }
+
+    private static func testActiveProviderWriteIsOwnerReadableOnly() {
+        withTempDirectory { _ in
+            try! ConfigStore.save([.opencodeGo])
+            try! ConfigStore.setActive(id: ProviderProfile.opencodeGo.id)
+            let attributes = try! FileManager.default.attributesOfItem(atPath: ConfigStore.activePath)
+            let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            Assert.eq(permissions & 0o777, 0o600, "active-provider.json 仅允许当前用户读写")
+        }
+    }
+
+    private static func testSaveBackupIsRedacted() {
+        withTempDirectory { directory in
+            let secret = "opaque-saved-key-1234567890"
+            let document = """
+            {
+              "version": 2,
+              "providers": [
+                {
+                  "id": "custom-1",
+                  "kind": "custom",
+                  "name": "Custom",
+                  "vendor": "Custom",
+                  "upstreamBaseURL": "https://api.example.com/v1",
+                  "injectSessionHeader": false,
+                  "userAgent": "GoForBuddy/0.3.1",
+                  "clientAPIKey": "\(secret)"
+                }
+              ]
+            }
+            """
+            try document.write(toFile: directory + "/providers.json", atomically: true, encoding: .utf8)
+            try ConfigStore.save([.opencodeGo])
+
+            let backups = try! FileManager.default.contentsOfDirectory(atPath: directory)
+                .filter { $0.hasPrefix("providers.json.bak-") }
+            Assert.eq(backups.count, 1, "保存时保留一份备份")
+            for backup in backups {
+                let contents = try! String(
+                    contentsOfFile: directory + "/" + backup,
+                    encoding: .utf8
+                )
+                Assert.isFalse(contents.contains(secret), "保存备份不得保留真实密钥")
             }
         }
     }
