@@ -9,6 +9,7 @@ use std::{
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
@@ -22,6 +23,7 @@ use crate::upstream::upstream_url;
 use tokio::net::TcpListener;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Callback contract for already-redacted proxy log lines.
 ///
@@ -121,6 +123,7 @@ pub fn router(config: ProxyConfig) -> Router {
         .route("/v1/models", any(forward_models))
         .route("/v1/chat/completions", any(forward_chat))
         .fallback(not_found)
+        .layer(middleware::from_fn(limit_request_headers))
         .with_state(state)
 }
 
@@ -157,6 +160,28 @@ async fn not_found(uri: Uri) -> Response {
         StatusCode::NOT_FOUND,
         &format!("unknown path: {}", normalized_path(uri.path())),
     )
+}
+
+async fn limit_request_headers(request: Request, next: Next) -> Response {
+    let header_bytes = request
+        .headers()
+        .iter()
+        .fold(0usize, |total, (name, value)| {
+            total.saturating_add(
+                name.as_str()
+                    .len()
+                    .saturating_add(value.as_bytes().len())
+                    .saturating_add(4),
+            )
+        });
+    if header_bytes > MAX_HEADER_BYTES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request headers exceed 65536 byte limit",
+        );
+    }
+
+    next.run(request).await
 }
 
 async fn forward_models(State(state): State<Arc<AppState>>, request: Request) -> Response {

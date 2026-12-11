@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use goforbuddy_core::session::session_id_for_body;
-use goforbuddy_proxy::server::{bind_and_serve, router, ProxyConfig, ServeError};
+use goforbuddy_proxy::server::{bind_and_serve, router, ProxyConfig, ServeError, MAX_HEADER_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -161,6 +161,15 @@ fn client() -> reqwest::Client {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
+}
+
+async fn send_raw_http(proxy: SocketAddr, request: String) -> String {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut buffer = Vec::new();
+    stream.read_to_end(&mut buffer).await.unwrap();
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 #[tokio::test]
@@ -486,4 +495,73 @@ async fn chunked_request_is_rejected_with_411() {
 
     assert!(text.starts_with("HTTP/1.1 411"), "got: {text}");
     assert!(text.contains("bridge_error"));
+}
+
+#[tokio::test]
+async fn request_header_limit_allows_regular_raw_request() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy.port()
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+    assert!(response.contains(r#"{"ok":true,"bridge":"opencode-go"}"#));
+}
+
+#[tokio::test]
+async fn request_header_limit_allows_headers_below_limit() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let value = format!("below-limit-marker-{}", "a".repeat(MAX_HEADER_BYTES - 1024));
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Header-Probe: {value}\r\n\r\n",
+        proxy.port()
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+    assert!(!response.contains("bridge_error"));
+}
+
+#[tokio::test]
+async fn request_header_limit_rejects_oversized_header_without_echo() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let marker = "oversized-header-value-marker";
+    let value = format!("{marker}-{}", "a".repeat(MAX_HEADER_BYTES));
+    for path in ["/health", "/v1/not-a-route"] {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Header-Probe: {value}\r\n\r\n",
+            proxy.port()
+        );
+        let response = send_raw_http(proxy, request).await;
+
+        assert!(
+            !response.contains(marker),
+            "oversized header value must not be echoed for {path}"
+        );
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("missing response body for {path}: {response}"));
+        assert!(
+            head.starts_with("HTTP/1.1 400"),
+            "got head for {path}: {head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "got head for {path}: {head}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["error"]["type"], "bridge_error");
+        assert_eq!(
+            payload["error"]["message"],
+            "request headers exceed 65536 byte limit"
+        );
+    }
 }
