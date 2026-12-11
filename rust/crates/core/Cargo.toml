@@ -15,6 +15,9 @@ reqwest.workspace = true
 tokio.workspace = true
 unicode-segmentation.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
