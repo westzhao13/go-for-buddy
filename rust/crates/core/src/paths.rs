@@ -27,9 +27,11 @@ pub struct ResolvedPaths {
 /// Resolve application paths for an explicit platform and environment map.
 ///
 /// Windows requires `APPDATA`, `LOCALAPPDATA`, and `USERPROFILE`; non-Windows
-/// requires `HOME`. `GOFORBUDDY_DATA_DIR` and `GOFORBUDDY_LOG_DIR` override the
-/// platform defaults on both branches. WorkBuddy's models path intentionally
-/// has no override because its location is still pending Phase 0 confirmation.
+/// requires `HOME`. Blank required values are treated as missing.
+/// `GOFORBUDDY_DATA_DIR` and `GOFORBUDDY_LOG_DIR` override the platform defaults
+/// on both branches; blank override values are ignored. WorkBuddy's models path
+/// intentionally has no override because its location is still pending Phase 0
+/// confirmation.
 pub fn resolve(
     is_windows: bool,
     environment: &BTreeMap<String, String>,
@@ -78,9 +80,13 @@ fn required<'a>(
     environment
         .get(name)
         .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
         .ok_or(PathsError::MissingEnvironmentVariable(name))
 }
 
 fn overridden(environment: &BTreeMap<String, String>, name: &str) -> Option<PathBuf> {
-    environment.get(name).map(PathBuf::from)
+    environment
+        .get(name)
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
 }

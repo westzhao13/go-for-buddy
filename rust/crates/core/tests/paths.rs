@@ -124,3 +124,54 @@ fn missing_required_environment_variables_are_reported() {
         PathsError::MissingEnvironmentVariable("HOME")
     ));
 }
+
+#[test]
+fn blank_required_environment_values_are_treated_as_missing() {
+    let blank_home = env(&[("HOME", "")]);
+    assert!(matches!(
+        resolve(false, &blank_home).unwrap_err(),
+        PathsError::MissingEnvironmentVariable("HOME")
+    ));
+
+    let whitespace_windows = env(&[
+        ("APPDATA", "   "),
+        ("LOCALAPPDATA", r"C:\Users\Test\AppData\Local"),
+        ("USERPROFILE", r"C:\Users\Test"),
+    ]);
+    assert!(matches!(
+        resolve(true, &whitespace_windows).unwrap_err(),
+        PathsError::MissingEnvironmentVariable("APPDATA")
+    ));
+}
+
+#[test]
+fn blank_overrides_are_ignored_and_platform_paths_are_used() {
+    let environment = env(&[
+        ("HOME", "/Users/test"),
+        ("APPDATA", r"C:\Users\Test\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\Test\AppData\Local"),
+        ("USERPROFILE", r"C:\Users\Test"),
+        ("GOFORBUDDY_DATA_DIR", "  "),
+        ("GOFORBUDDY_LOG_DIR", ""),
+    ]);
+
+    let macos_paths = resolve(false, &environment).unwrap();
+    assert_eq!(
+        macos_paths.config_dir,
+        Path::new("/Users/test/Library/Application Support/GoForBuddy")
+    );
+    assert_eq!(
+        macos_paths.log_dir,
+        Path::new("/Users/test/Library/Logs/GoForBuddy")
+    );
+
+    let windows_paths = resolve(true, &environment).unwrap();
+    assert_eq!(
+        windows_paths.config_dir,
+        Path::new(r"C:\Users\Test\AppData\Roaming\GoForBuddy")
+    );
+    assert_eq!(
+        windows_paths.log_dir,
+        Path::new(r"C:\Users\Test\AppData\Local\GoForBuddy\logs")
+    );
+}

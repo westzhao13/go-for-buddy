@@ -3,10 +3,13 @@
 //! WorkBuddy may normalize models.json to either `{"models": [...]}` or a
 //! top-level array. Writes preserve whichever shape is already present; a new
 //! file uses the object shape.
+//!
+//! The adapter assumes a single writer, matching the Swift application. It
+//! does not attempt cross-process locking.
 
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -23,6 +26,9 @@ use crate::{
 
 const DISPLAY_NAME_LIMIT: usize = 24;
 const BACKUP_LIMIT: usize = 5;
+const MODELS_BYTES_LIMIT: u64 = 32 * 1024 * 1024;
+const TEMP_NAME_ATTEMPTS: usize = 8;
+const BACKUP_NAME_ATTEMPTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkBuddyError {
@@ -34,6 +40,25 @@ pub enum WorkBuddyError {
     MissingConfig,
     #[error("当前配置里没有 Go for Buddy 写入的模型条目")]
     NothingManaged,
+    #[error("供应商不在托管列表，已取消写入 WorkBuddy")]
+    UnmanagedProvider,
+    #[error("WorkBuddy 配置已替换，但读回校验失败")]
+    ReadbackMismatch {
+        #[source]
+        source: Option<io::Error>,
+    },
+    #[error("WorkBuddy 配置文件过大：{size} 字节，上限 {limit} 字节")]
+    FileTooLarge { size: u64, limit: u64 },
+    #[error("无法创建 WorkBuddy 备份文件")]
+    BackupCollision,
+    #[error("无法创建 WorkBuddy 临时文件")]
+    TemporaryFileCollision,
+    #[error("无法访问 WorkBuddy 配置文件：{message}")]
+    Io {
+        message: String,
+        #[source]
+        source: io::Error,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +125,10 @@ impl WorkBuddyConfig {
     }
 
     /// Replaces the active provider's managed rows and preserves foreign rows.
+    ///
+    /// `profile` must be one of the injected managed providers. This keeps
+    /// write and restore ownership symmetric: every row written here can be
+    /// removed by `restore`.
     pub fn write(
         &self,
         models: &[ModelInfo],
@@ -108,6 +137,13 @@ impl WorkBuddyConfig {
     ) -> Result<WorkBuddyReport, WorkBuddyError> {
         if models.is_empty() {
             return Err(WorkBuddyError::NoAvailableModels);
+        }
+        if !self
+            .managed_providers
+            .iter()
+            .any(|managed| managed.id == profile.id)
+        {
+            return Err(WorkBuddyError::UnmanagedProvider);
         }
 
         let existing = self.existing_document()?;
@@ -136,7 +172,7 @@ impl WorkBuddyConfig {
         let payload = shape.payload(rows);
         let data = serde_json::to_vec_pretty(&payload).map_err(|_| WorkBuddyError::InvalidFile)?;
         write_atomic(&self.path, &data)?;
-        self.validate_readback()?;
+        self.validate_readback(&payload)?;
 
         Ok(WorkBuddyReport {
             written: models.len(),
@@ -186,11 +222,16 @@ impl WorkBuddyConfig {
         let payload = shape.payload(foreign);
         let data = serde_json::to_vec_pretty(&payload).map_err(|_| WorkBuddyError::InvalidFile)?;
         write_atomic(&self.path, &data)?;
-        self.validate_readback()?;
+        self.validate_readback(&payload)?;
 
         Ok(removed)
     }
 
+    /// Reads one of WorkBuddy's two accepted document shapes.
+    ///
+    /// Extra top-level keys are intentionally not preserved. The Swift adapter
+    /// also rebuilds the object with only `"models"`, so retaining those keys
+    /// here would diverge from WorkBuddy's observed behavior.
     fn existing_document(&self) -> Result<Option<ExistingDocument>, WorkBuddyError> {
         let Some(data) = read_if_exists(&self.path)? else {
             return Ok(None);
@@ -219,25 +260,22 @@ impl WorkBuddyConfig {
         }
     }
 
-    fn validate_readback(&self) -> Result<(), WorkBuddyError> {
-        let data = fs::read(&self.path).map_err(|_| WorkBuddyError::InvalidFile)?;
-        let value: Value =
-            serde_json::from_slice(&data).map_err(|_| WorkBuddyError::InvalidFile)?;
-        match value {
-            Value::Object(object) => object
-                .get("models")
-                .and_then(Value::as_array)
-                .is_some_and(|rows| rows.iter().all(Value::is_object))
-                .then_some(())
-                .ok_or(WorkBuddyError::InvalidFile),
-            Value::Array(rows) if rows.iter().all(Value::is_object) => Ok(()),
-            _ => Err(WorkBuddyError::InvalidFile),
+    fn validate_readback(&self, expected: &Value) -> Result<(), WorkBuddyError> {
+        let data = fs::read(&self.path).map_err(|error| WorkBuddyError::ReadbackMismatch {
+            source: Some(error),
+        })?;
+        let value: Value = serde_json::from_slice(&data)
+            .map_err(|_| WorkBuddyError::ReadbackMismatch { source: None })?;
+        if value != *expected {
+            return Err(WorkBuddyError::ReadbackMismatch { source: None });
         }
+        Ok(())
     }
 
     fn backup_if_needed(&self) -> Result<Option<PathBuf>, WorkBuddyError> {
         if let Some(data) = read_if_exists(&self.path)? {
-            let backup = self.unique_backup_path();
+            let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+            let backup = self.unique_backup_path_at(&timestamp, BACKUP_NAME_ATTEMPTS)?;
             write_atomic(&backup, &data)?;
             trim_backups(&self.path, BACKUP_LIMIT);
             Ok(Some(backup))
@@ -246,25 +284,28 @@ impl WorkBuddyConfig {
         }
     }
 
-    fn unique_backup_path(&self) -> PathBuf {
-        let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    fn unique_backup_path_at(
+        &self,
+        timestamp: &str,
+        attempts: usize,
+    ) -> Result<PathBuf, WorkBuddyError> {
         let file_name = self
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("models.json");
-        let mut backup = self
-            .path
-            .with_file_name(format!("{file_name}.bak-{timestamp}"));
-        for suffix in 1.. {
+        for suffix in 0..attempts {
+            let backup_name = if suffix == 0 {
+                format!("{file_name}.bak-{timestamp}")
+            } else {
+                format!("{file_name}.bak-{timestamp}-{suffix}")
+            };
+            let backup = self.path.with_file_name(backup_name);
             if !backup.exists() {
-                return backup;
+                return Ok(backup);
             }
-            backup = self
-                .path
-                .with_file_name(format!("{file_name}.bak-{timestamp}-{suffix}"));
         }
-        unreachable!("the loop either returns or advances the suffix forever")
+        Err(WorkBuddyError::BackupCollision)
     }
 }
 
@@ -281,14 +322,36 @@ fn is_managed(row: &Value, profiles: &[ProviderProfile]) -> bool {
 }
 
 fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, WorkBuddyError> {
+    read_if_exists_with_limit(path, MODELS_BYTES_LIMIT)
+}
+
+fn read_if_exists_with_limit(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, WorkBuddyError> {
     match fs::metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(WorkBuddyError::InvalidFile),
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(WorkBuddyError::InvalidFile);
+            }
+            if metadata.len() > limit {
+                return Err(WorkBuddyError::FileTooLarge {
+                    size: metadata.len(),
+                    limit,
+                });
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(WorkBuddyError::Io {
+                message: format!("无法读取 {}", path.display()),
+                source: error,
+            })
+        }
     }
     fs::read(path)
         .map(Some)
-        .map_err(|_| WorkBuddyError::InvalidFile)
+        .map_err(|error| WorkBuddyError::Io {
+            message: format!("无法读取 {}", path.display()),
+            source: error,
+        })
 }
 
 fn make_entry(model: &ModelInfo, profile: &ProviderProfile, port: u16) -> WorkBuddyEntry {
@@ -328,7 +391,10 @@ fn short_display_name(name: &str) -> String {
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), WorkBuddyError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|_| WorkBuddyError::InvalidFile)?;
+            fs::create_dir_all(parent).map_err(|error| WorkBuddyError::Io {
+                message: format!("无法创建 {}", parent.display()),
+                source: error,
+            })?;
         }
     }
 
@@ -336,50 +402,70 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), WorkBuddyError> {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or_default();
-    let temp = path.with_extension(format!("tmp-{unique}"));
-    write_protected(&temp, data).map_err(|_| WorkBuddyError::InvalidFile)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("models.json");
 
-    // WorkBuddy and antivirus software can hold models.json briefly on
-    // Windows. Three 50 ms retries avoid turning that transient state into a
-    // user-facing failure; the final error remains explicit.
-    for attempt in 0..=3 {
-        match fs::rename(&temp, path) {
-            Ok(()) => return Ok(()),
+    for attempt in 0..TEMP_NAME_ATTEMPTS {
+        let temp = path.with_file_name(format!("{file_name}.tmp-{unique}-{attempt}"));
+        let mut file = match open_protected(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                let kind = error.kind();
-                if attempt == 3 || kind != std::io::ErrorKind::PermissionDenied {
-                    break;
+                return Err(WorkBuddyError::Io {
+                    message: format!("无法创建 {}", temp.display()),
+                    source: error,
+                })
+            }
+        };
+        if let Err(error) = file.write_all(data) {
+            let _ = fs::remove_file(&temp);
+            return Err(WorkBuddyError::Io {
+                message: format!("无法写入 {}", temp.display()),
+                source: error,
+            });
+        }
+        drop(file);
+
+        // WorkBuddy and antivirus software can hold models.json briefly on
+        // Windows. Three 50 ms retries avoid turning that transient state into
+        // a user-facing failure; the final error remains explicit.
+        for rename_attempt in 0..=3 {
+            match fs::rename(&temp, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let kind = error.kind();
+                    if rename_attempt < 3 && kind == io::ErrorKind::PermissionDenied {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    let _ = fs::remove_file(&temp);
+                    return Err(WorkBuddyError::Io {
+                        message: format!("无法替换 {}", path.display()),
+                        source: error,
+                    });
                 }
-                thread::sleep(Duration::from_millis(50));
             }
         }
     }
-
-    let _ = fs::remove_file(&temp);
-    Err(WorkBuddyError::InvalidFile)
+    Err(WorkBuddyError::TemporaryFileCollision)
 }
 
 #[cfg(unix)]
-fn write_protected(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn open_protected(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = OpenOptions::new()
-        .create(true)
+    OpenOptions::new()
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(data)
+        .open(path)
 }
 
 #[cfg(not(unix))]
-fn write_protected(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    file.write_all(data)
+fn open_protected(path: &Path) -> io::Result<fs::File> {
+    OpenOptions::new().create_new(true).write(true).open(path)
 }
 
 fn trim_backups(path: &Path, limit: usize) {
@@ -404,5 +490,67 @@ fn trim_backups(path: &Path, limit: usize) {
     backups.reverse();
     for name in backups.into_iter().skip(limit) {
         let _ = fs::remove_file(directory.join(name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn protected_temp_writes_do_not_clobber_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json.tmp-existing");
+        fs::write(&path, "sentinel").unwrap();
+
+        let error = open_protected(&path).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn read_if_exists_rejects_files_over_the_configured_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json");
+        fs::write(&path, "12345").unwrap();
+
+        let error = read_if_exists_with_limit(&path, 4).unwrap_err();
+
+        assert!(matches!(
+            error,
+            WorkBuddyError::FileTooLarge { size: 5, limit: 4 }
+        ));
+    }
+
+    #[test]
+    fn readback_mismatch_has_a_distinct_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json");
+        fs::write(&path, r#"{"models":[]}"#).unwrap();
+        let config = WorkBuddyConfig::new(path.clone(), vec![ProviderProfile::opencode_go()]);
+
+        let error = config
+            .validate_readback(&json!({"models":[{"id":"expected"}]}))
+            .unwrap_err();
+
+        assert!(matches!(error, WorkBuddyError::ReadbackMismatch { .. }));
+    }
+
+    #[test]
+    fn backup_collision_handling_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json");
+        let config = WorkBuddyConfig::new(path.clone(), vec![ProviderProfile::opencode_go()]);
+
+        let collision = directory.path().join("models.json.bak-fixed");
+        fs::write(&collision, "occupied").unwrap();
+        let backup = config.unique_backup_path_at("fixed", 2).unwrap();
+        assert_eq!(backup, directory.path().join("models.json.bak-fixed-1"));
+
+        fs::write(directory.path().join("models.json.bak-fixed-1"), "occupied").unwrap();
+        let error = config.unique_backup_path_at("fixed", 2).unwrap_err();
+        assert!(matches!(error, WorkBuddyError::BackupCollision));
     }
 }

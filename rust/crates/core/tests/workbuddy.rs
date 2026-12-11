@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use goforbuddy_core::{
     models::ModelInfo,
@@ -60,6 +64,22 @@ fn backup_count(path: &Path) -> usize {
                 .starts_with("models.json.bak-")
         })
         .count()
+}
+
+struct CurrentDirectoryGuard {
+    previous: PathBuf,
+}
+
+impl Drop for CurrentDirectoryGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+fn enter_directory(path: &Path) -> CurrentDirectoryGuard {
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(path).unwrap();
+    CurrentDirectoryGuard { previous }
 }
 
 #[test]
@@ -127,6 +147,78 @@ fn generated_entry_keys_are_swift_sorted_in_both_shapes() {
             "{label} entry keys must be emitted in Swift sorted order"
         );
     }
+}
+
+#[test]
+fn write_requires_the_active_profile_to_be_managed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let unmanaged = profile("unmanaged", "Unmanaged");
+
+    let error = writer(&path)
+        .write(&[model("model-a", "Model A")], &unmanaged, 8787)
+        .unwrap_err();
+
+    assert!(matches!(error, WorkBuddyError::UnmanagedProvider));
+    assert!(!path.exists());
+}
+
+#[test]
+fn write_then_restore_removes_the_rows_write_created() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    let config = WorkBuddyConfig::new(path.clone(), vec![ProviderProfile::opencode_go()]);
+
+    config
+        .write(
+            &[model("model-a", "Model A")],
+            &ProviderProfile::opencode_go(),
+            8787,
+        )
+        .unwrap();
+    assert!(config.has_managed_entries());
+
+    let removed = config.restore().unwrap();
+
+    assert_eq!(removed, 1);
+    assert!(!config.has_managed_entries());
+    let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(document, json!({"models":[]}));
+}
+
+#[test]
+fn object_writes_intentionally_drop_extra_top_level_fields_like_swift() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("models.json");
+    write(
+        &path,
+        r#"{"models":[{"id":"old","providerId":"opencode-go"}],"schemaVersion":1}"#,
+    );
+
+    writer(&path)
+        .write(
+            &[model("model-a", "Model A")],
+            &ProviderProfile::opencode_go(),
+            8787,
+        )
+        .unwrap();
+
+    let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        document,
+        json!({"models": [
+            {
+                "apiKey": "bridge",
+                "id": "model-a",
+                "name": "Model A (Go)",
+                "providerId": "opencode-go",
+                "supportsImages": true,
+                "supportsToolCall": true,
+                "url": "http://127.0.0.1:8787/v1/chat/completions",
+                "vendor": "OpenCode Go"
+            }
+        ]})
+    );
 }
 
 #[test]
@@ -288,14 +380,12 @@ fn backup_rotation_also_works_for_a_relative_target() {
         fs::write(backup, "old").unwrap();
     }
 
-    let previous_directory = std::env::current_dir().unwrap();
-    std::env::set_current_dir(directory.path()).unwrap();
+    let _directory_guard = enter_directory(directory.path());
     let result = writer(Path::new("models.json")).write(
         &[model("new", "New")],
         &ProviderProfile::opencode_go(),
         8787,
     );
-    std::env::set_current_dir(previous_directory).unwrap();
     result.unwrap();
 
     let names: BTreeSet<String> = fs::read_dir(directory.path())
