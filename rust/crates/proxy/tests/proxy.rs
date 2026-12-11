@@ -136,20 +136,19 @@ async fn spawn_upstream() -> (SocketAddr, UpstreamState) {
 async fn spawn_proxy(upstream: SocketAddr) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let config = ProxyConfig {
-        port: address.port(),
-        upstream_base: format!(
+    let config = ProxyConfig::new(
+        address.port(),
+        format!(
             "http://127.0.0.1:{}/inference/go/openai/v1",
             upstream.port()
         )
         .parse()
         .unwrap(),
-        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
-        inject_session_header: true,
-        timeout: Duration::from_secs(600),
-        api_key: "test-key-123".to_string(),
-        log: None,
-    };
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(600),
+        "test-key-123",
+    );
     let app = router(config);
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -171,22 +170,22 @@ async fn model_forwarding_logs_only_safe_request_details() {
     let proxy = listener.local_addr().unwrap();
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let log_lines = lines.clone();
-    let config = ProxyConfig {
-        port: proxy.port(),
-        upstream_base: format!(
+    let config = ProxyConfig::new(
+        proxy.port(),
+        format!(
             "http://127.0.0.1:{}/inference/go/openai/v1",
             upstream.port()
         )
         .parse()
         .unwrap(),
-        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
-        inject_session_header: true,
-        timeout: Duration::from_secs(10),
-        api_key: "configured-live-key-123456".to_string(),
-        log: Some(Arc::new(move |line: &str| {
-            log_lines.lock().unwrap().push(line.to_string());
-        })),
-    };
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(10),
+        "configured-live-key-123456",
+    )
+    .with_log(Arc::new(move |line: &str| {
+        log_lines.lock().unwrap().push(line.to_string());
+    }));
     tokio::spawn(async move {
         axum::serve(listener, router(config)).await.unwrap();
     });
@@ -332,17 +331,16 @@ async fn known_paths_with_wrong_methods_get_bridge_error_json() {
 async fn port_in_use_returns_port_in_use_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let config = ProxyConfig {
-        port: address.port(),
-        upstream_base: "https://opencode.ai/inference/go/openai/v1"
+    let config = ProxyConfig::new(
+        address.port(),
+        "https://opencode.ai/inference/go/openai/v1"
             .parse()
             .unwrap(),
-        user_agent: "opencode-go-bridge/1.0 (WorkBuddy)".to_string(),
-        inject_session_header: true,
-        timeout: Duration::from_secs(1),
-        api_key: "test-key-123".to_string(),
-        log: None,
-    };
+        "opencode-go-bridge/1.0 (WorkBuddy)",
+        true,
+        Duration::from_secs(1),
+        "test-key-123",
+    );
 
     let error = bind_and_serve(config).await.unwrap_err();
 

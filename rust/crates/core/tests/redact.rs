@@ -1,4 +1,4 @@
-use goforbuddy_core::redact::redact;
+use goforbuddy_core::redact::{redact, Redactor};
 
 #[test]
 fn known_secret_is_redacted_without_a_prefix() {
@@ -40,6 +40,14 @@ fn generic_probe_reason_redacts_known_secret_and_workspace_id() {
 }
 
 #[test]
+fn redactor_debug_output_does_not_expose_known_secrets() {
+    let debug = format!("{:?}", Redactor::new(["opaque-live-key-1234567890"]));
+
+    assert!(!debug.contains("opaque-live-key-1234567890"));
+    assert!(debug.contains("Redactor"));
+}
+
+#[test]
 fn common_credential_fields_are_redacted() {
     let input = "\
 apiKey=abcdefghijklmnop clientAPIKey: qrstuvwxyz123456
@@ -77,6 +85,14 @@ fn benign_token_count_is_preserved() {
 #[test]
 fn jwt_is_redacted() {
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let output = redact(&format!("header={jwt}"), &[]);
+
+    assert_eq!(output, "header=<jwt>");
+}
+
+#[test]
+fn jwt_ending_in_hyphen_is_redacted() {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQAAAAA-";
     let output = redact(&format!("header={jwt}"), &[]);
 
     assert_eq!(output, "header=<jwt>");

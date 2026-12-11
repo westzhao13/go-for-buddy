@@ -12,7 +12,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use goforbuddy_core::{redact::redact, session::session_id_for_body};
+use goforbuddy_core::{redact::Redactor, session::session_id_for_body};
 use url::Url;
 
 use crate::headers::upstream_headers;
@@ -23,6 +23,11 @@ use tokio::net::TcpListener;
 
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Callback contract for already-redacted proxy log lines.
+///
+/// Hooks run synchronously on an async worker and therefore must not block.
+/// A disk-backed logger should forward lines through a dedicated writer thread
+/// or a bounded channel owned by the shell, never through an unbounded queue.
 type LogHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
@@ -33,7 +38,8 @@ pub struct ProxyConfig {
     pub inject_session_header: bool,
     pub timeout: Duration,
     pub api_key: String,
-    pub log: Option<LogHook>,
+    /// Private so external code cannot bypass `with_log` and `log`.
+    log: Option<LogHook>,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -51,10 +57,39 @@ impl fmt::Debug for ProxyConfig {
 }
 
 impl ProxyConfig {
+    pub fn new(
+        port: u16,
+        upstream_base: Url,
+        user_agent: impl Into<String>,
+        inject_session_header: bool,
+        timeout: Duration,
+        api_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            port,
+            upstream_base,
+            user_agent: user_agent.into(),
+            inject_session_header,
+            timeout,
+            api_key: api_key.into(),
+            log: None,
+        }
+    }
+
+    /// Installs the only externally reachable log callback.
+    ///
+    /// The callback receives lines already passed through the same `Redactor`
+    /// rules used by core logging. It must be non-blocking; disk writes should
+    /// happen on a dedicated thread or through a bounded channel in the shell.
+    pub fn with_log(mut self, log: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
     fn log(&self, message: &str) {
         if let Some(log) = self.log.as_ref() {
-            let known_secrets = [self.api_key.clone()];
-            log(&redact(message, &known_secrets));
+            let redactor = Redactor::new([self.api_key.as_str()]);
+            log(&redactor.redact(message));
         }
     }
 }
@@ -301,4 +336,31 @@ fn error_response(status: StatusCode, message: &str) -> Response {
         payload.to_string(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn log_hook_receives_already_redacted_content() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let hook_lines = lines.clone();
+        let config = ProxyConfig::new(
+            0,
+            "http://127.0.0.1".parse().unwrap(),
+            "test-agent",
+            false,
+            Duration::from_secs(1),
+            "configured-live-key-123456",
+        )
+        .with_log(Arc::new(move |line: &str| {
+            hook_lines.lock().unwrap().push(line.to_string());
+        }));
+
+        config.log("Bearer configured-live-key-123456");
+
+        assert_eq!(lines.lock().unwrap().as_slice(), ["Bearer <redacted>"]);
+    }
 }

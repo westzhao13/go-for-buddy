@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, sync::OnceLock};
+use std::{cmp::Reverse, fmt, sync::OnceLock};
 
 use regex::Regex;
 use url::form_urlencoded::byte_serialize;
@@ -11,6 +11,40 @@ static EMAIL: OnceLock<Regex> = OnceLock::new();
 static WORKSPACE_ID: OnceLock<Regex> = OnceLock::new();
 static SESSION_ID: OnceLock<Regex> = OnceLock::new();
 static API_KEY: OnceLock<Regex> = OnceLock::new();
+
+/// Owns the caller-provided secrets used by [`crate::logging::LogFile`].
+///
+/// The list is explicit at construction, so a logger cannot silently choose an
+/// empty secret set. This type never reads the environment or a credential
+/// store; the shell must pass every current credential and provider key.
+pub struct Redactor {
+    known_secrets: Vec<String>,
+}
+
+impl fmt::Debug for Redactor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Redactor")
+            .field("known_secrets", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Redactor {
+    pub fn new<I, S>(known_secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            known_secrets: known_secrets.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        redact(text, &self.known_secrets)
+    }
+}
 
 /// Redacts caller-known secrets and common credential-shaped values.
 ///
@@ -54,7 +88,7 @@ pub fn redact(text: &str, known_secrets: &[String]) -> String {
             }
         })
         .into_owned();
-    output = jwt().replace_all(&output, "<jwt>").into_owned();
+    output = jwt().replace_all(&output, "<jwt>$2").into_owned();
     output = email().replace_all(&output, "<email>").into_owned();
     output = workspace_id()
         .replace_all(&output, "<workspace>")
@@ -87,8 +121,10 @@ fn credential_field() -> &'static Regex {
 
 fn jwt() -> &'static Regex {
     JWT.get_or_init(|| {
-        Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-            .expect("jwt pattern must compile")
+        Regex::new(
+            r"\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})([^A-Za-z0-9_-]|$)",
+        )
+        .expect("jwt pattern must compile")
     })
 }
 
