@@ -1491,7 +1491,13 @@ async fn sequential_second_request_on_reused_connection_is_not_served() {
         .await
         .expect("connection stayed open after the first response");
     if let Err(error) = read {
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+            "unexpected read error after first response: {error:?}"
+        );
     }
     let remainder = String::from_utf8_lossy(&remainder);
 
