@@ -1,6 +1,6 @@
 # Rust Tests
 
-Run the Rust checks from this directory:
+Run the Rust checks from the repository root:
 
 ```sh
 cd rust
