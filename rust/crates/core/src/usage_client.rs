@@ -16,6 +16,7 @@ use crate::{
 
 pub const DEFAULT_ENDPOINT: &str = "https://opencode.ai/zen/go/v1/usage";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const MAX_USAGE_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageError {
@@ -91,12 +92,33 @@ impl UsageClient {
             return Err(UsageError::Http(status.as_u16()));
         }
 
-        let data = response
-            .bytes()
-            .await
-            .map_err(|error| network_error(&error, key))?;
+        let data = read_success_body(response, key).await?;
         parse_usage(&data, Utc::now()).ok_or(UsageError::Decode)
     }
+}
+
+async fn read_success_body(response: reqwest::Response, key: &str) -> Result<Vec<u8>, UsageError> {
+    let content_length = response.content_length();
+    if content_length.is_some_and(|length| length > MAX_USAGE_RESPONSE_BYTES as u64) {
+        return Err(UsageError::BadResponse);
+    }
+
+    let mut data = Vec::with_capacity(content_length.unwrap_or(0) as usize);
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| network_error(&error, key))?
+    {
+        let Some(next_length) = data.len().checked_add(chunk.len()) else {
+            return Err(UsageError::BadResponse);
+        };
+        if next_length > MAX_USAGE_RESPONSE_BYTES {
+            return Err(UsageError::BadResponse);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 fn network_error(error: &reqwest::Error, key: &str) -> UsageError {

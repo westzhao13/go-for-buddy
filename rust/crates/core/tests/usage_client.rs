@@ -10,10 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use goforbuddy_core::{
-    provider::ProviderProfile,
-    usage_client::{UsageClient, UsageError},
-};
+use goforbuddy_core::usage_client::{UsageClient, UsageError};
 use tokio::{net::TcpListener, task::JoinHandle};
 use url::Url;
 
@@ -26,9 +23,15 @@ const VALID_USAGE: &str = r#"{
 }"#;
 
 #[derive(Clone)]
+enum TestBody {
+    Full(String),
+    Chunked(Vec<Vec<u8>>),
+}
+
+#[derive(Clone)]
 struct TestReply {
     status: StatusCode,
-    body: String,
+    body: TestBody,
     delay: Duration,
 }
 
@@ -36,7 +39,15 @@ impl TestReply {
     fn raw(status: StatusCode, body: impl Into<String>) -> Self {
         Self {
             status,
-            body: body.into(),
+            body: TestBody::Full(body.into()),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn chunked(status: StatusCode, chunks: Vec<Vec<u8>>) -> Self {
+        Self {
+            status,
+            body: TestBody::Chunked(chunks),
             delay: Duration::ZERO,
         }
     }
@@ -114,10 +125,17 @@ async fn handle_usage(State(state): State<Arc<ServerState>>, request: Request<Bo
         tokio::time::sleep(state.reply.delay).await;
     }
 
+    let body = match &state.reply.body {
+        TestBody::Full(body) => Body::from(body.clone()),
+        TestBody::Chunked(chunks) => Body::from_stream(futures_util::stream::iter(
+            chunks.clone().into_iter().map(Ok::<_, std::io::Error>),
+        )),
+    };
+
     (
         state.reply.status,
         [(header::CONTENT_TYPE, "application/json")],
-        state.reply.body.clone(),
+        body,
     )
         .into_response()
 }
@@ -154,8 +172,39 @@ async fn sends_exact_trimmed_request_contract() {
     assert_eq!(requests[0].accept.as_deref(), Some("application/json"));
     assert_eq!(
         requests[0].user_agent.as_deref(),
-        Some(ProviderProfile::opencode_go().user_agent.as_str())
+        Some("opencode-go-bridge/1.0 (WorkBuddy)")
     );
+}
+
+#[tokio::test]
+async fn oversized_response_with_content_length_maps_to_bad_response() {
+    let body = "x".repeat(1024 * 1024 + 1);
+    let server = spawn_server(TestReply::raw(StatusCode::OK, body)).await;
+
+    let error = client(&server, Duration::from_secs(1))
+        .fetch("usage-secret-key-123456")
+        .await
+        .expect_err("oversized response must fail");
+
+    assert_eq!(error, UsageError::BadResponse);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn oversized_chunked_response_maps_to_bad_response() {
+    let server = spawn_server(TestReply::chunked(
+        StatusCode::OK,
+        vec![vec![b'x'; 32 * 1024], vec![b'x'; 1024 * 1024]],
+    ))
+    .await;
+
+    let error = client(&server, Duration::from_secs(1))
+        .fetch("usage-secret-key-123456")
+        .await
+        .expect_err("oversized chunked response must fail");
+
+    assert_eq!(error, UsageError::BadResponse);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
