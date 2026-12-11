@@ -37,6 +37,10 @@ const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 const PREFLIGHT_BUFFER_LIMIT: usize =
     MAX_HEADER_BYTES + MAX_REQUEST_LINE_BYTES + PREFLIGHT_CHUNK_BYTES;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+const MIN_HEADER_CONTRIBUTION_BYTES: usize = 4;
+/// `header_bytes` charges at least four bytes per field, so this conservative
+/// bound lets the byte preflight, rather than Hyper's parser, decide the limit.
+const PARSER_MAX_HEADERS: usize = MAX_HEADER_BYTES / MIN_HEADER_CONTRIBUTION_BYTES;
 
 /// Callback contract for already-redacted proxy log lines.
 ///
@@ -155,6 +159,7 @@ pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<(), Ser
         tokio::spawn(async move {
             let mut builder = http1::Builder::new();
             builder.half_close(true);
+            builder.max_headers(PARSER_MAX_HEADERS);
             let _ = builder
                 .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
                 .await;
@@ -358,35 +363,48 @@ impl axum::serve::Listener for PreflightListener {
     }
 }
 
-async fn preflight_connection(mut stream: TcpStream) -> Option<PrefetchedStream> {
-    let mut prefix = Vec::with_capacity(PREFLIGHT_CHUNK_BYTES);
-    loop {
-        if let Some(end) = find_header_end(&prefix) {
-            match raw_header_bytes(&prefix[..end]) {
-                Some(bytes) if !within_header_limit(bytes) => {
-                    reject_oversized_headers(stream).await;
-                    return None;
+async fn preflight_connection(stream: TcpStream) -> Option<PrefetchedStream> {
+    preflight_connection_with_timeout(stream, PREFLIGHT_TIMEOUT).await
+}
+
+async fn preflight_connection_with_timeout(
+    stream: TcpStream,
+    timeout: Duration,
+) -> Option<PrefetchedStream> {
+    let collection = async move {
+        let mut stream = stream;
+        let mut prefix = Vec::with_capacity(PREFLIGHT_CHUNK_BYTES);
+        loop {
+            if let Some(end) = find_header_end(&prefix) {
+                match raw_header_bytes(&prefix[..end]) {
+                    Some(bytes) if !within_header_limit(bytes) => {
+                        reject_oversized_headers(stream).await;
+                        return None;
+                    }
+                    Some(_) | None => return Some(PrefetchedStream::new(stream, prefix)),
                 }
-                Some(_) | None => return Some(PrefetchedStream::new(stream, prefix)),
             }
-        }
 
-        if prefix.len() >= PREFLIGHT_BUFFER_LIMIT {
-            reject_oversized_headers(stream).await;
-            return None;
-        }
+            if prefix.len() >= PREFLIGHT_BUFFER_LIMIT {
+                reject_oversized_headers(stream).await;
+                return None;
+            }
 
-        let mut chunk = [0u8; PREFLIGHT_CHUNK_BYTES];
-        let read = tokio::time::timeout(PREFLIGHT_TIMEOUT, stream.read(&mut chunk)).await;
-        let count = match read {
-            Ok(Ok(count)) => count,
-            Ok(Err(_)) | Err(_) => return None,
-        };
-        if count == 0 {
-            return None;
+            let mut chunk = [0u8; PREFLIGHT_CHUNK_BYTES];
+            let count = match stream.read(&mut chunk).await {
+                Ok(count) => count,
+                Err(_) => return None,
+            };
+            if count == 0 {
+                return None;
+            }
+            prefix.extend_from_slice(&chunk[..count]);
         }
-        prefix.extend_from_slice(&chunk[..count]);
-    }
+    };
+
+    tokio::time::timeout(timeout, collection)
+        .await
+        .unwrap_or_default()
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -698,5 +716,32 @@ mod tests {
         config.log("Bearer configured-live-key-123456");
 
         assert_eq!(lines.lock().unwrap().as_slice(), ["Bearer <redacted>"]);
+    }
+
+    #[tokio::test]
+    async fn preflight_timeout_applies_to_entire_header_collection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let preflight = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            preflight_connection_with_timeout(stream, Duration::from_millis(100)).await
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let writer = tokio::spawn(async move {
+            loop {
+                if client.write_all(b"X-Probe: a\r\n").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(1), preflight)
+            .await
+            .expect("trickled headers must not extend the preflight deadline")
+            .unwrap();
+
+        writer.abort();
+        assert!(result.is_none());
     }
 }

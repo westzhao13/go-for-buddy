@@ -766,6 +766,28 @@ async fn request_header_limit_preempts_hyper_header_count_limit() {
 }
 
 #[tokio::test]
+async fn request_header_limit_allows_tiny_headers_above_hyper_default_count() {
+    let (upstream, _) = spawn_upstream().await;
+    let proxy = spawn_proxy(upstream).await;
+    let mut headers = String::new();
+    for index in 0..101 {
+        headers.push_str(&format!("X-Probe-{index:03}: x\r\n"));
+    }
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{headers}\r\n",
+        proxy.port()
+    );
+
+    let response = send_raw_http(proxy, request).await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "101 tiny headers are well below the byte limit and should reach /health, got: {response}"
+    );
+    assert!(response.contains(r#"{"ok":true,"bridge":"opencode-go"}"#));
+}
+
+#[tokio::test]
 async fn request_header_limit_preempts_hyper_buffer_limit() {
     let (upstream, _) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;
