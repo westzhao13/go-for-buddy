@@ -94,6 +94,42 @@ fn first_write_creates_the_object_shape() {
 }
 
 #[test]
+fn generated_entry_keys_are_swift_sorted_in_both_shapes() {
+    for (label, existing) in [
+        ("object", r#"{"models":[{"providerId":"opencode-go"}]}"#),
+        ("array", r#"[{"providerId":"opencode-go"}]"#),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json");
+        write(&path, existing);
+
+        writer(&path)
+            .write(
+                &[model("model-a", "Model A")],
+                &ProviderProfile::opencode_go(),
+                8787,
+            )
+            .unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let positions = [
+            raw.find("\"apiKey\":").unwrap(),
+            raw.find("\"id\":").unwrap(),
+            raw.find("\"name\":").unwrap(),
+            raw.find("\"providerId\":").unwrap(),
+            raw.find("\"supportsImages\":").unwrap(),
+            raw.find("\"supportsToolCall\":").unwrap(),
+            raw.find("\"url\":").unwrap(),
+            raw.find("\"vendor\":").unwrap(),
+        ];
+        assert!(
+            positions.windows(2).all(|window| window[0] < window[1]),
+            "{label} entry keys must be emitted in Swift sorted order"
+        );
+    }
+}
+
+#[test]
 fn writes_replace_own_rows_and_preserve_foreign_rows_in_each_shape() {
     for (label, existing) in [
         (

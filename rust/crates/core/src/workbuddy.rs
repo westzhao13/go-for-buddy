@@ -47,14 +47,14 @@ pub struct WorkBuddyReport {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct WorkBuddyEntry {
+    api_key: String,
     id: String,
     name: String,
-    vendor: String,
     provider_id: String,
-    api_key: String,
-    url: String,
-    supports_tool_call: bool,
     supports_images: bool,
+    supports_tool_call: bool,
+    url: String,
+    vendor: String,
 }
 
 #[derive(Debug)]
@@ -298,14 +298,14 @@ fn make_entry(model: &ModelInfo, profile: &ProviderProfile, port: u16) -> WorkBu
     };
 
     WorkBuddyEntry {
+        api_key: "bridge".to_string(),
         id: model.id.clone(),
         name,
-        vendor: profile.vendor.clone(),
         provider_id: profile.id.clone(),
-        api_key: "bridge".to_string(),
-        url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
-        supports_tool_call: model.tools,
         supports_images: model.vision,
+        supports_tool_call: model.tools,
+        url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        vendor: profile.vendor.clone(),
     }
 }
 
