@@ -2,11 +2,14 @@
 
 把 OpenCode Go 套餐一键接入 WorkBuddy，并统一处理上游地址、鉴权、User-Agent、会话头、模型清单、探活和套餐用量显示。
 
+<img width="756" height="708" alt="微信图片_20261211104236_3_20" src="https://github.com/user-attachments/assets/9a930065-223f-4cbe-9a09-77db6000c044" />
 
 使用说明见 [docs/USAGE.md](docs/USAGE.md)。
 
 
-## 菜单
+## Bar 菜单
+
+<img width="1152" height="919" alt="微信图片_20261211103951_2_20" src="https://github.com/user-attachments/assets/3e3c05f0-aea9-4390-9272-1c2dd4d0d462" />
 
 | 菜单项 | 作用 |
 |---|---|
