@@ -666,11 +666,7 @@ async fn forward_models(State(state): State<Arc<AppState>>, request: Request) ->
 
     match state.client.get(url).headers(headers).send().await {
         Ok(upstream) => relay_response(&state, upstream, false).await,
-        Err(error) => error_response(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream connect failed: {error}"),
-        ),
+        Err(_) => error_response(&state, StatusCode::BAD_GATEWAY, "upstream request failed"),
     }
 }
 
@@ -743,11 +739,7 @@ async fn forward_chat(State(state): State<Arc<AppState>>, request: Request) -> R
         .await
     {
         Ok(upstream) => relay_response(&state, upstream, streaming).await,
-        Err(error) => error_response(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream connect failed: {error}"),
-        ),
+        Err(_) => error_response(&state, StatusCode::BAD_GATEWAY, "upstream request failed"),
     }
 }
 
@@ -792,10 +784,10 @@ async fn relay_response(
                     .insert(header::CONTENT_TYPE, content_type);
                 response
             }
-            Err(error) => error_response(
+            Err(_) => error_response(
                 state,
                 StatusCode::BAD_GATEWAY,
-                &format!("upstream read failed: {error}"),
+                "upstream response read failed",
             ),
         }
     }

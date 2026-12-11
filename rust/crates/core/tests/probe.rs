@@ -1,5 +1,6 @@
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{
         atomic::{AtomicUsize, Ordering},

@@ -1405,6 +1405,47 @@ async fn closed_upstream_returns_502_bridge_error_without_api_key() {
 }
 
 #[tokio::test]
+async fn closed_upstream_returns_502_bridge_error_without_arbitrary_query_url() {
+    const OPAQUE_QUERY_VALUE: &str = "opaque-marker-secret";
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_upstream = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let upstream_base = format!(
+        "http://127.0.0.1:{}/inference/go/openai/v1",
+        closed_upstream.port()
+    );
+    let full_upstream_url = format!("{upstream_base}/models?q={OPAQUE_QUERY_VALUE}");
+
+    let (proxy, server) = spawn_proxy_with_options(upstream_base, "test-key-123", None).await;
+    let response = client()
+        .get(format!(
+            "http://127.0.0.1:{}/v1/models?q={OPAQUE_QUERY_VALUE}",
+            proxy.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response.text().await.unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["error"]["type"], "bridge_error");
+    assert_eq!(payload["error"]["message"], "upstream request failed");
+    assert!(
+        !body.contains(OPAQUE_QUERY_VALUE),
+        "response leaked non-credential query value"
+    );
+    assert!(
+        !body.contains(&full_upstream_url),
+        "response leaked the full upstream URL"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn chunked_request_is_rejected_with_411() {
     let (upstream, _) = spawn_upstream().await;
     let proxy = spawn_proxy(upstream).await;

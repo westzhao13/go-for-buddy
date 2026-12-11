@@ -14,5 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       # Rust tests intentionally read contract fixtures from the repository root.
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
+      - run: cargo fmt -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
