@@ -54,6 +54,13 @@ Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 Op
 4. 填写 OpenCode Go API Key，保存并启动代理。
 5. 代理启动后会自动写入 WorkBuddy 配置。
 
+如果 macOS 没有显示「仍要打开」，先确认 `GoForBuddy.app` 已经拖入 `Applications`，再执行：
+
+```bash
+sudo xattr -dr com.apple.quarantine "/Applications/GoForBuddy.app"
+open "/Applications/GoForBuddy.app"
+```
+
 **Windows（便携版 zip）**：
 
 1. 从 [Releases](https://github.com/westzhao13/go-for-buddy/releases) 或 `Rust Windows` CI Artifact 下载 `GoForBuddy-windows-x64-portable.zip` 并解压。

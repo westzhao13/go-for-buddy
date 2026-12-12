@@ -53,6 +53,13 @@ Go for Buddy is a macOS menu bar app. It starts a lightweight OpenAI-compatible 
 4. Enter your OpenCode Go API key, save, and start the proxy.
 5. Once the proxy starts, the WorkBuddy configuration is written automatically.
 
+If macOS does not show "Open Anyway", confirm that `GoForBuddy.app` is in `Applications`, then run:
+
+```bash
+sudo xattr -dr com.apple.quarantine "/Applications/GoForBuddy.app"
+open "/Applications/GoForBuddy.app"
+```
+
 **Windows (portable zip)**:
 
 1. Download `GoForBuddy-windows-x64-portable.zip` from [Releases](https://github.com/westzhao13/go-for-buddy/releases) or the `Rust Windows` CI artifact and extract it.
