@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+
+printf '%s\n' "$*" >> "${SECURITY_LOG:?}"
+
+case "${1:-}" in
+    create-keychain)
+        : > "${@: -1}"
+        ;;
+    import)
+        if [[ "${FAKE_SECURITY_IMPORT_EXIT:-0}" != "0" ]]; then
+            echo "security: SecKeychainItemImport: Unable to decode the provided data." >&2
+            exit "$FAKE_SECURITY_IMPORT_EXIT"
+        fi
+        ;;
+    find-identity)
+        if [[ "${FAKE_SECURITY_NO_IDENTITY:-0}" == "1" ]]; then
+            echo "     0 valid identities found"
+        else
+            echo '  1) ABCDEF0123456789 "Developer ID Application: Test Developer (TEAM123)"'
+            echo "     1 valid identities found"
+        fi
+        ;;
+    delete-keychain)
+        if [[ -e "${@: -1}" ]]; then
+            unlink "${@: -1}"
+        fi
+        ;;
+esac

@@ -12,6 +12,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test macOS signing certificate importer
+        run: tests/scripts/import-macos-signing-certificate.test.sh
       - name: Run macOS unit tests
         run: scripts/test.sh
       - name: Build and package macOS DMG

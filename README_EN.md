@@ -156,7 +156,7 @@ NOTARY_PROFILE="notarytool-profile" \
 scripts/package-macos.sh --release
 ```
 
-The GitHub Release workflow requires these secrets: `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_KEYCHAIN_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
+The GitHub Release workflow requires these secrets: `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`. The certificate secret must be a canonical single-line Base64 encoding of the `.p12` file.
 
 ## CLI
 

@@ -157,7 +157,7 @@ NOTARY_PROFILE="notarytool-profile" \
 scripts/package-macos.sh --release
 ```
 
-GitHub Release 工作流需要配置这些 secrets：`MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_KEYCHAIN_PASSWORD`、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD`。
+GitHub Release 工作流需要配置这些 secrets：`MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD`。其中证书 secret 必须是 `.p12` 文件的单行规范 Base64。
 
 ## CLI
 
