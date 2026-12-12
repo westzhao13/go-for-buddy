@@ -143,19 +143,21 @@ cargo fmt -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-生成 macOS DMG：
+生成本地测试 DMG（ad-hoc 签名，不用于对外分发）：
 
 ```bash
 scripts/package-macos.sh
 ```
 
-对外发布需要 Developer ID 证书，并建议完成 Apple 公证：
+正式发布必须使用 Developer ID 签名并完成 Apple 公证。`--release` 会在缺少凭据时失败，并在完成后验证签名、公证票据和 Gatekeeper：
 
 ```bash
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 NOTARY_PROFILE="notarytool-profile" \
-scripts/package-macos.sh
+scripts/package-macos.sh --release
 ```
+
+GitHub Release 工作流需要配置这些 secrets：`MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_KEYCHAIN_PASSWORD`、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD`。
 
 ## CLI
 

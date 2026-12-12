@@ -142,19 +142,21 @@ cargo fmt -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Build a macOS DMG:
+Build a local test DMG (ad-hoc signed; not for distribution):
 
 ```bash
 scripts/package-macos.sh
 ```
 
-Public distribution requires a Developer ID certificate and should be notarized by Apple:
+Public releases require Developer ID signing and Apple notarization. `--release` fails when credentials are missing and verifies the signature, notarization ticket, and Gatekeeper acceptance before finishing:
 
 ```bash
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 NOTARY_PROFILE="notarytool-profile" \
-scripts/package-macos.sh
+scripts/package-macos.sh --release
 ```
+
+The GitHub Release workflow requires these secrets: `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_KEYCHAIN_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
 
 ## CLI
 

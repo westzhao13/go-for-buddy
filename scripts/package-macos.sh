@@ -7,10 +7,12 @@
 # Developer ID signed and notarized release:
 #   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 #   NOTARY_PROFILE="notarytool-profile" \
-#   scripts/package-macos.sh
+#   scripts/package-macos.sh --release
 #
 # Alternatively provide APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD
-# instead of NOTARY_PROFILE. Use --skip-build to package the current app.
+# instead of NOTARY_PROFILE. Release mode requires signing and notarization,
+# then verifies the DMG with Gatekeeper. Use --skip-build to package the
+# current app.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,15 +23,20 @@ BUILD_VERSION="$(plutil -extract CFBundleVersion raw "$ROOT/scripts/Info.plist")
 ARCH="$(uname -m)"
 DMG="$DIST/GoForBuddy-${VERSION}-${ARCH}.dmg"
 SKIP_BUILD=false
+RELEASE=false
+NOTARY_ARGS=()
 
 usage() {
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build)
             SKIP_BUILD=true
+            ;;
+        --release)
+            RELEASE=true
             ;;
         -h|--help)
             usage
@@ -43,6 +50,23 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+fi
+
+if [[ "$RELEASE" == true ]]; then
+    if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
+        echo "发布模式需要 CODESIGN_IDENTITY（Developer ID Application）" >&2
+        exit 1
+    fi
+    if [[ ${#NOTARY_ARGS[@]} -eq 0 ]]; then
+        echo "发布模式需要 NOTARY_PROFILE，或 APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD" >&2
+        exit 1
+    fi
+fi
 
 if [[ "$SKIP_BUILD" == false ]]; then
     GOFORBUDDY_NO_REOPEN=1 "$ROOT/scripts/build.sh" --clean
@@ -78,24 +102,21 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
 fi
 
-NOTARY_ARGS=()
-if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-    NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
-elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
-    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
-fi
-
 if [[ ${#NOTARY_ARGS[@]} -gt 0 ]]; then
-    if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
+    [[ -n "${CODESIGN_IDENTITY:-}" ]] || {
         echo "公证需要 Developer ID 签名，请设置 CODESIGN_IDENTITY" >&2
         exit 1
-    fi
+    }
     echo "→ 提交 Apple 公证"
     xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait
     xcrun stapler staple "$DMG"
     xcrun stapler validate "$DMG"
 else
     echo "→ 跳过公证（未设置 NOTARY_PROFILE 或 APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD）"
+fi
+
+if [[ "$RELEASE" == true ]]; then
+    "$ROOT/scripts/verify-macos-release.sh" "$DMG"
 fi
 
 echo "产物：$DMG"
