@@ -21,7 +21,12 @@ use serde_json::{json, Value};
 use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
-use crate::{models::ModelInfo, provider::ProviderProfile, redact::Redactor};
+use crate::{
+    fs_util::{is_loopback_host, is_retryable_rename_error},
+    models::ModelInfo,
+    provider::ProviderProfile,
+    redact::Redactor,
+};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_CONCURRENCY: usize = 6;
@@ -139,9 +144,13 @@ impl ProbeClient {
     }
 
     pub fn from_config(config: ProbeConfig, redactor: Redactor) -> Result<Self, ProbeError> {
+        let mut builder = reqwest::Client::builder();
+        if is_loopback_url(&config.endpoint) {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
             config,
-            http: reqwest::Client::builder().build()?,
+            http: builder.build()?,
             redactor: Arc::new(redactor),
         })
     }
@@ -460,9 +469,7 @@ impl TemporaryCacheFile {
             match fs::rename(&path, target) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    if rename_attempt < CACHE_RENAME_RETRIES
-                        && error.kind() == io::ErrorKind::PermissionDenied
-                    {
+                    if rename_attempt < CACHE_RENAME_RETRIES && is_retryable_rename_error(&error) {
                         thread::sleep(CACHE_RENAME_RETRY_DELAY);
                         continue;
                     }
@@ -538,4 +545,29 @@ fn sanitize_result(result: &ProbeResult, redactor: &Redactor) -> ProbeResult {
     clean.error = result.error.as_deref().map(|text| redactor.redact(text));
     clean.reason = result.reason.as_deref().map(|text| redactor.redact(text));
     clean
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_loopback_probe_endpoints() {
+        assert!(is_loopback_url(
+            &Url::parse("http://127.0.0.1:8787/v1/chat/completions").unwrap()
+        ));
+        assert!(is_loopback_url(
+            &Url::parse("http://localhost:8787/v1/chat/completions").unwrap()
+        ));
+        assert!(is_loopback_url(
+            &Url::parse("http://[::1]:8787/v1/chat/completions").unwrap()
+        ));
+        assert!(!is_loopback_url(
+            &Url::parse("https://opencode.ai/inference/go/openai/v1/chat/completions").unwrap()
+        ));
+    }
 }

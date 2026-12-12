@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::provider::{ProviderKind, ProviderProfile};
+use crate::{
+    fs_util::{self, is_loopback_host},
+    provider::{ProviderKind, ProviderProfile},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -78,7 +81,7 @@ pub fn validate(providers: &[ProviderProfile], port: u16) -> Vec<String> {
                     "https" => 443,
                     _ => 80,
                 });
-                if is_loopback(host) && effective_port == port {
+                if is_loopback_host(host) && effective_port == port {
                     errors.push(format!(
                         "provider {} upstream must not point at the proxy itself",
                         profile.id
@@ -133,13 +136,6 @@ fn valid_provider_id(id: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-fn is_loopback(host: &str) -> bool {
-    let normalized = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
-    normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
 }
 
 pub struct ConfigStore {
@@ -257,17 +253,5 @@ fn read_active_id(path: &Path) -> Option<String> {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
-    let temp = path.with_extension(format!(
-        "tmp-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::write(&temp, data)
-        .map_err(|error| ConfigError::Io(format!("cannot write {}: {error}", temp.display())))?;
-    fs::rename(&temp, path).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        ConfigError::Io(format!("cannot replace {}: {error}", path.display()))
-    })
+    fs_util::write_atomic(path, data, "config.json").map_err(ConfigError::Io)
 }

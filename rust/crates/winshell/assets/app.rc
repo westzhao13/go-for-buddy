@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+
+1 24 "app.manifest"
+101 ICON "app.ico"
+102 ICON "tray-running.ico"
+103 ICON "tray-stopped.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,3,1,0
+PRODUCTVERSION 0,3,1,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Go for Buddy"
+            VALUE "FileVersion", "0.3.1"
+            VALUE "InternalName", "GoForBuddy"
+            VALUE "OriginalFilename", "GoForBuddy.exe"
+            VALUE "ProductName", "Go for Buddy"
+            VALUE "ProductVersion", "0.3.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

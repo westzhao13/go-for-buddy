@@ -1,5 +1,6 @@
 pub mod config;
 pub mod credentials;
+pub(crate) mod fs_util;
 pub mod logging;
 pub mod models;
 pub mod paths;

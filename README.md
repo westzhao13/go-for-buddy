@@ -46,11 +46,19 @@ Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 Op
 
 ### 安装
 
+**macOS**：
+
 1. 从 [Releases](https://github.com/westzhao13/go-for-buddy/releases) 下载最新 `.dmg`。
 2. 打开 DMG，把 `GoForBuddy.app` 拖入 `Applications`。
 3. 启动 Go for Buddy，在菜单中打开「配置 API…」。
 4. 填写 OpenCode Go API Key，保存并启动代理。
 5. 代理启动后会自动写入 WorkBuddy 配置。
+
+**Windows（便携版 zip）**：
+
+1. 从 [Releases](https://github.com/westzhao13/go-for-buddy/releases) 或 `Rust Windows` CI Artifact 下载 `GoForBuddy-windows-x64-portable.zip` 并解压。
+2. 直接运行 `GoForBuddy.exe`（同目录带 `GoForBuddy.portable` 时数据与日志存放在解压目录；删除该文件则使用 `%APPDATA%\GoForBuddy` 与 `%LOCALAPPDATA%\GoForBuddy\logs`；API Key 保存在 Windows 凭据管理器中）。
+3. 首次运行可能触发 **Windows Defender SmartScreen** 未签名提醒，点击「更多信息」→「仍要运行」即可。
 
 ### 从源码构建
 

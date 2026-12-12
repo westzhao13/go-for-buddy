@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
+    fs_util::is_retryable_rename_error,
     models::ModelInfo,
     provider::{ProviderKind, ProviderProfile},
     settings::Settings,
@@ -488,8 +489,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), WorkBuddyError> {
             match fs::rename(&temp, path) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    let kind = error.kind();
-                    if rename_attempt < 3 && kind == io::ErrorKind::PermissionDenied {
+                    if rename_attempt < 3 && is_retryable_rename_error(&error) {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }

@@ -12,13 +12,18 @@ thiserror.workspace = true
 chrono.workspace = true
 url.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 unicode-segmentation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
+reqwest = { workspace = true, features = ["native-tls", "system-proxy"] }
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { workspace = true, features = ["rustls-tls"] }
 
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }

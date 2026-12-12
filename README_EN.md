@@ -45,11 +45,19 @@ Go for Buddy is a macOS menu bar app. It starts a lightweight OpenAI-compatible 
 
 ### Installation
 
+**macOS**:
+
 1. Download the latest `.dmg` from [Releases](https://github.com/westzhao13/go-for-buddy/releases).
 2. Open the DMG and drag `GoForBuddy.app` into `Applications`.
 3. Launch Go for Buddy and open "Configure API..." from the menu.
 4. Enter your OpenCode Go API key, save, and start the proxy.
 5. Once the proxy starts, the WorkBuddy configuration is written automatically.
+
+**Windows (portable zip)**:
+
+1. Download `GoForBuddy-windows-x64-portable.zip` from [Releases](https://github.com/westzhao13/go-for-buddy/releases) or the `Rust Windows` CI artifact and extract it.
+2. Run `GoForBuddy.exe` (keeping `GoForBuddy.portable` beside the binary stores config and logs in the extracted folder; removing it uses `%APPDATA%\GoForBuddy` and `%LOCALAPPDATA%\GoForBuddy\logs`; the API key is stored in Windows Credential Manager).
+3. Because the Windows binary is unsigned, **Windows Defender SmartScreen** may prompt on first launch — click "More info" → "Run anyway".
 
 ### Build from Source
 

@@ -20,3 +20,20 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo fmt -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build Windows release binary
+        run: cargo build --release --locked --bin GoForBuddy
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $exe = Join-Path (Get-Location) "target\release\GoForBuddy.exe"
+          $size = (Get-Item $exe).Length
+          Write-Host "GoForBuddy.exe release size: $size bytes ($([math]::Round($size / 1MB, 2)) MB)"
+          $stage = Join-Path (Get-Location) "target\portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage "GoForBuddy.exe")
+          New-Item -ItemType File -Force -Path (Join-Path $stage "GoForBuddy.portable") | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath "target\GoForBuddy-windows-x64-portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GoForBuddy-windows-x64-portable
+          path: rust/target/GoForBuddy-windows-x64-portable.zip
