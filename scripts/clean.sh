@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGETS=(
     "$ROOT/build"
     "$ROOT/.build"
+    "$ROOT/tests/unit/.build"
     "$ROOT/dist"
     "$ROOT/rust/target"
 )

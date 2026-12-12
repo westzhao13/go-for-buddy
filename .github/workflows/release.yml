@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.4.0); must match repo version"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $expected = $tag.TrimStart('v')
+          $toml = Get-Content -Raw "rust\Cargo.toml"
+          if ($toml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Could not read workspace version from rust/Cargo.toml"
+          }
+          $actual = $Matches[1]
+          if ($actual -ne $expected) {
+            throw "Tag version ($expected) does not match rust/Cargo.toml ($actual)"
+          }
+      - name: Test, check, build, and package Windows portable zip
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -Test -Package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/GoForBuddy-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches macOS Info.plist version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          EXPECTED="${TAG#v}"
+          ACTUAL="$(plutil -extract CFBundleShortVersionString raw scripts/Info.plist)"
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "Tag version ($EXPECTED) does not match scripts/Info.plist ($ACTUAL)" >&2
+            exit 1
+          fi
+      - name: Run macOS unit tests
+        run: scripts/test.sh
+      - name: Build and package macOS DMG
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/GoForBuddy-*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Go for Buddy $TAG" \
+              --generate-notes
+          fi
