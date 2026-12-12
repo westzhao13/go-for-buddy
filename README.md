@@ -62,13 +62,19 @@ Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 Op
 
 ### 从源码构建
 
-需要 macOS Command Line Tools。项目不依赖 Xcode 工程。
+**macOS**（需要 Command Line Tools，不依赖 Xcode 工程）：
 
 ```bash
 git clone https://github.com/westzhao13/go-for-buddy.git
 cd go-for-buddy
 scripts/build.sh
 open build/GoForBuddy.app
+```
+
+**Windows**（需要 Rust `stable-x86_64-pc-windows-msvc` 与 Visual Studio Build Tools C++ 工作负载）：
+
+```powershell
+.\scripts\build-windows.ps1 -Test -Package
 ```
 
 ## 工作方式

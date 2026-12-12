@@ -61,13 +61,19 @@ Go for Buddy is a macOS menu bar app. It starts a lightweight OpenAI-compatible 
 
 ### Build from Source
 
-macOS Command Line Tools are required. The project does not depend on an Xcode project.
+**macOS** (requires Command Line Tools; no Xcode project needed):
 
 ```bash
 git clone https://github.com/westzhao13/go-for-buddy.git
 cd go-for-buddy
 scripts/build.sh
 open build/GoForBuddy.app
+```
+
+**Windows** (requires Rust `stable-x86_64-pc-windows-msvc` and Visual Studio Build Tools C++ workload):
+
+```powershell
+.\scripts\build-windows.ps1 -Test -Package
 ```
 
 ## How It Works

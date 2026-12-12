@@ -8,32 +8,16 @@ on:
 jobs:
   test:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       # Rust tests intentionally read contract fixtures from the repository root.
-      - run: cargo test --workspace --locked
-      - run: cargo fmt -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build Windows release binary
-        run: cargo build --release --locked --bin GoForBuddy
-      - name: Package portable zip
+      - name: Test, check, build, and package Windows portable zip
         shell: pwsh
-        run: |
-          $exe = Join-Path (Get-Location) "target\release\GoForBuddy.exe"
-          $size = (Get-Item $exe).Length
-          Write-Host "GoForBuddy.exe release size: $size bytes ($([math]::Round($size / 1MB, 2)) MB)"
-          $stage = Join-Path (Get-Location) "target\portable-stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $exe (Join-Path $stage "GoForBuddy.exe")
-          New-Item -ItemType File -Force -Path (Join-Path $stage "GoForBuddy.portable") | Out-Null
-          Compress-Archive -Path "$stage\*" -DestinationPath "target\GoForBuddy-windows-x64-portable.zip" -Force
+        run: ./scripts/build-windows.ps1 -Test -Package
       - uses: actions/upload-artifact@v4
         with:
           name: GoForBuddy-windows-x64-portable
-          path: rust/target/GoForBuddy-windows-x64-portable.zip
+          path: dist/GoForBuddy-*-windows-x64-portable.zip
