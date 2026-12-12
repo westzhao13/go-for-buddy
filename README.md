@@ -1,5 +1,7 @@
 # Go for Buddy
 
+**简体中文** | [English](README_EN.md)
+
 <p align="center">
   <strong>把 OpenCode Go 一键接入 WorkBuddy 的轻量级本地代理。</strong><br>
   A lightweight local proxy that connects OpenCode Go to WorkBuddy.
