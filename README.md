@@ -28,11 +28,11 @@ Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 Op
 
 ## 界面
 
-| 菜单栏 | 配置 |
+| Workbuddy菜单栏 | Workbuddy配置 |
 |---|---|
 | <img width="344" alt="Go for Buddy 菜单" src="https://github.com/user-attachments/assets/7fca435d-0d1a-407d-9800-22aca851b982"> | <img width="882" alt="Go for Buddy 配置窗口" src="https://github.com/user-attachments/assets/abbac1fc-f613-4342-a6f1-051848a67848"> |
 
-| Go for Buddy Bar 菜单 | WorkBuddy 配置 |
+| MacOS Bar | Windows Bar |
 |---|---|
 | <img width="409" alt="Go for Buddy Bar 菜单" src="https://github.com/user-attachments/assets/3b929e73-16ae-4c3e-b67f-834c8c2b0486"> | <img width="409" alt="WorkBuddy 配置" src="https://github.com/user-attachments/assets/c143ed47-6f0e-471d-9aa7-1b780a397e37"> |
 
