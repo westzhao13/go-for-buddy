@@ -1,85 +1,151 @@
 # Go for Buddy
 
-把 OpenCode Go 套餐一键接入 WorkBuddy，并统一处理上游地址、鉴权、User-Agent、会话头、模型清单、探活和套餐用量显示。
+<p align="center">
+  <strong>把 OpenCode Go 一键接入 WorkBuddy 的轻量级本地代理。</strong><br>
+  A lightweight local proxy that connects OpenCode Go to WorkBuddy.
+</p>
 
-选项:
+<p align="center">
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple">
+  <img alt="Swift" src="https://img.shields.io/badge/Swift-6-orange?logo=swift">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-workspace-000000?logo=rust">
+  <a href="https://github.com/westzhao13/go-for-buddy/actions/workflows/rust-windows.yml"><img alt="Rust Windows" src="https://github.com/westzhao13/go-for-buddy/actions/workflows/rust-windows.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/westzhao13/go-for-buddy"></a>
+</p>
 
-<img width="344" height="397" alt="image" src="https://github.com/user-attachments/assets/7fca435d-0d1a-407d-9800-22aca851b982" />
+Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 OpenAI API 的轻量代理，把 OpenCode Go 的模型接入 WorkBuddy，并统一处理上游地址、鉴权、User-Agent、会话头、模型发现、探活和套餐用量显示。
 
-配置:
+## 功能亮点
 
-<img width="882" height="673" alt="image" src="https://github.com/user-attachments/assets/abbac1fc-f613-4342-a6f1-051848a67848" />
+- 一键接入：填写 OpenCode Go API Key，启动代理后自动配置 WorkBuddy 自定义模型。
+- 模型同步：自动拉取最新模型列表，并并发探活可用模型。
+- 用量展示：在菜单栏查看 OpenCode Go 的 5 小时、每周和每月套餐用量。
+- 安全写入：写入前备份、原子替换、读回校验，并保留其他供应商配置。
+- 本地凭据：真实 API Key 只保存在本机凭据文件，不写入 WorkBuddy 配置。
+- 配置可逆：支持手动写入、启动后自动写入，以及移除 Go for Buddy 管理的模型。
 
+## 界面
 
-使用说明见 [docs/USAGE.md](docs/USAGE.md)。
+| 菜单栏 | 配置 |
+|---|---|
+| <img width="344" alt="Go for Buddy 菜单" src="https://github.com/user-attachments/assets/7fca435d-0d1a-407d-9800-22aca851b982"> | <img width="882" alt="Go for Buddy 配置窗口" src="https://github.com/user-attachments/assets/abbac1fc-f613-4342-a6f1-051848a67848"> |
 
+<p align="center">
+  <img width="409" alt="Go for Buddy Bar 菜单" src="https://github.com/user-attachments/assets/3b929e73-16ae-4c3e-b67f-834c8c2b0486">
+</p>
 
-## Bar 菜单
+## 快速开始
 
-<img width="409" height="363" alt="image" src="https://github.com/user-attachments/assets/3b929e73-16ae-4c3e-b67f-834c8c2b0486" />
+### 环境要求
 
+- macOS 13 或更高版本
+- 已安装 WorkBuddy
+- OpenCode Go API Key
+
+### 安装
+
+1. 从 [Releases](https://github.com/westzhao13/go-for-buddy/releases) 下载最新 `.dmg`。
+2. 打开 DMG，把 `GoForBuddy.app` 拖入 `Applications`。
+3. 启动 Go for Buddy，在菜单中打开「配置 API…」。
+4. 填写 OpenCode Go API Key，保存并启动代理。
+5. 代理启动后会自动写入 WorkBuddy 配置。
+
+### 从源码构建
+
+需要 macOS Command Line Tools。项目不依赖 Xcode 工程。
+
+```bash
+git clone https://github.com/westzhao13/go-for-buddy.git
+cd go-for-buddy
+scripts/build.sh
+open build/GoForBuddy.app
+```
+
+## 工作方式
+
+```mermaid
+flowchart LR
+    WB[WorkBuddy] -->|OpenAI-compatible request| P[Go for Buddy local proxy]
+    P -->|auth, session header, user agent| OG[OpenCode Go]
+    P --> M[Model discovery and probing]
+    P --> U[Plan usage API]
+    P <--> C[~/.workbuddy/models.json]
+```
+
+WorkBuddy 使用 `http://127.0.0.1:8787/v1/chat/completions`，本地代理使用的客户端 Key 固定为 `bridge`。真实的 OpenCode Go API Key 只由 Go for Buddy 保存在本机。
+
+## 菜单功能
 
 | 菜单项 | 作用 |
 |---|---|
 | 用量 | 显示 OpenCode Go 的 5 小时、每周、每月用量百分比 |
-| 代理状态行 | 显示是否在线、本地端口、PID 和上次检测时间 |
-| 启动代理 / 停止代理 | 控制 app 进程内的 Swift 代理；端口被无关进程占用时不会强杀 |
-| 配置 API… | OpenCode Go 只需填写 API Key；当前版本暂时隐藏自定义 API 配置入口 |
+| 代理状态 | 显示是否在线、本地端口、PID 和上次检测时间 |
+| 启动代理 / 停止代理 | 控制 app 进程内的代理；端口被无关进程占用时不会强杀 |
+| 配置 API… | 配置 OpenCode Go API Key |
 | 拉取并测试模型 | 经本地代理拉取模型清单并并发探活 |
 | 写入 WorkBuddy 配置… | 只写入本次可用模型；无可用模型时不改动现有文件 |
-| 供应商 | 切换当前可用供应商；关闭自定义入口时只显示 OpenCode Go |
+| 供应商 | 切换当前可用供应商 |
 | 打开模型配置… | 打开 `~/.workbuddy/models.json` |
 | 打开日志目录 | 打开 `~/Library/Logs/GoForBuddy/` |
 
-配置窗口保存后会同时更新 `providers.json`、`credentials.json` 和激活项，再重启代理。
+## 隐私与凭据
 
-## 配置与凭据
+- API Key 保存在 `~/Library/Application Support/GoForBuddy/credentials.json`，文件权限为 `0600`。
+- API Key 不会写入 `providers.json`，也不会写入 `~/.workbuddy/models.json`。
+- WorkBuddy 收到的 Key 是固定的 `bridge`，不是真实 API Key。
+- 日志会对 Key、Authorization、JWT、邮箱、workspace/session ID 和查询参数进行脱敏。
+- WorkBuddy 配置写入前会备份，并只保留最近 5 份备份。
 
-供应商配置：`~/Library/Application Support/GoForBuddy/providers.json`
+> 请勿提交 `credentials.json`、`.env` 或包含真实 Key 的日志。
 
-```json
-{
-  "version": 2,
-  "providers": [
-    {
-      "id": "opencode-go",
-      "kind": "preset",
-      "name": "OpenCode Go",
-      "vendor": "OpenCode Go",
-      "upstreamBaseURL": "https://opencode.ai/inference/go/openai/v1",
-      "injectSessionHeader": true,
-      "userAgent": "opencode-go-bridge/1.0 (WorkBuddy)",
-      "clientAPIKey": "bridge"
-    },
-    {
-      "id": "custom-1",
-      "kind": "custom",
-      "name": "我的供应商",
-      "vendor": "我的供应商",
-      "upstreamBaseURL": "https://api.example.com/v1",
-      "injectSessionHeader": false,
-      "userAgent": "GoForBuddy/0.3.1",
-      "clientAPIKey": "bridge",
-      "customModels": [
-        { "id": "model-a", "name": "模型 A", "context": 131072, "vision": true, "tools": true }
-      ]
-    }
-  ]
-}
-```
+## 配置路径
 
-## 构建
+| 内容 | 路径 |
+|---|---|
+| 供应商配置 | `~/Library/Application Support/GoForBuddy/providers.json` |
+| API Key | `~/Library/Application Support/GoForBuddy/credentials.json` |
+| 探活缓存 | `~/Library/Application Support/GoForBuddy/probe-cache.json` |
+| 应用日志 | `~/Library/Logs/GoForBuddy/goforbuddy.log` |
+| 代理日志 | `~/Library/Logs/GoForBuddy/bridge.log` |
+| WorkBuddy 配置 | `~/.workbuddy/models.json` |
+
+## 开发
+
+Swift 应用：
 
 ```bash
 scripts/build.sh
 scripts/test.sh
-open build/GoForBuddy.app
+```
+
+Rust workspace：
+
+```bash
+cd rust
+cargo test --workspace --locked
+cargo fmt -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+生成 macOS DMG：
+
+```bash
+scripts/package-macos.sh
+```
+
+对外发布需要 Developer ID 证书，并建议完成 Apple 公证：
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="notarytool-profile" \
+scripts/package-macos.sh
 ```
 
 ## CLI
 
 ```bash
 B=build/GoForBuddy.app/Contents/MacOS/GoForBuddy
+
 $B --version
 $B --status
 $B --health
@@ -90,17 +156,16 @@ $B --models
 $B --probe
 $B --write-workbuddy
 $B --serve
-$B --start-legacy-bridge
 ```
 
-## 关键文件路径
+完整的配置、写入规则、端口处理和常见问题见 [docs/USAGE.md](docs/USAGE.md)。
 
-| 内容 | 路径 |
-|---|---|
-| app | `build/GoForBuddy.app` |
-| 供应商配置 | `~/Library/Application Support/GoForBuddy/providers.json` |
-| API Key | `~/Library/Application Support/GoForBuddy/credentials.json` |
-| 探活缓存 | `~/Library/Application Support/GoForBuddy/probe-cache.json` |
-| 应用日志 | `~/Library/Logs/GoForBuddy/goforbuddy.log` |
-| 桥/子进程日志 | `~/Library/Logs/GoForBuddy/bridge.log` |
-| WorkBuddy 配置 | `~/.workbuddy/models.json` |
+## 文档
+
+- [使用说明](docs/USAGE.md)
+- [Rust workspace](rust/README.md)
+- [Windows CI](.github/workflows/rust-windows.yml)
+
+## License
+
+[MIT](LICENSE) © 2026 XiangZhao
