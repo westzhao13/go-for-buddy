@@ -5,7 +5,7 @@ import Foundation
 // Go for Buddy — menu bar model wiring utility.
 
 enum Const {
-    static let version = "0.4.0"
+    static let version = "0.4.1"
     static let port = Int(ProcessInfo.processInfo.environment["GOFORBUDDY_PORT"] ?? "8787") ?? 8787
     static let bridgeScript = ("~/.local/share/opencode-go-bridge/bridge.py" as NSString).expandingTildeInPath
     static let workbuddyConfig = ("~/.workbuddy/models.json" as NSString).expandingTildeInPath
