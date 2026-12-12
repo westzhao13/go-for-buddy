@@ -66,7 +66,7 @@ if [[ -x "$LSREGISTER" ]]; then
     echo "→ 已刷新 LaunchServices 图标注册"
 fi
 echo "产物：${APP}（$(stat -f%z "${BIN}") 字节）"
-if [[ "$RESTART_APP" == true ]]; then
+if [[ "$RESTART_APP" == true && "${GOFORBUDDY_NO_REOPEN:-0}" != "1" ]]; then
     if open -n "$APP"; then
         echo "→ 已用新构建重新打开 Go for Buddy"
     else
