@@ -167,6 +167,7 @@ mod gui {
                 MenuCommand::ToggleStartup => self.worker.send(UiCmd::ToggleStartup),
                 MenuCommand::OpenModelsFile => self.worker.send(UiCmd::OpenModelsFile),
                 MenuCommand::OpenLogDir => self.worker.send(UiCmd::OpenLogDir),
+                MenuCommand::CheckUpdate => self.worker.send(UiCmd::CheckUpdate { manual: true }),
                 MenuCommand::Quit => return true,
             }
             false

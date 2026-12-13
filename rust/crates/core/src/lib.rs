@@ -9,6 +9,8 @@ pub mod provider;
 pub mod redact;
 pub mod session;
 pub mod settings;
+pub mod update;
+pub mod update_client;
 pub mod usage;
 pub mod usage_client;
 pub mod workbuddy;

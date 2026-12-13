@@ -22,6 +22,8 @@ use goforbuddy_core::{
     paths::ResolvedPaths,
     provider::{ProviderKind, ProviderProfile},
     settings::Settings,
+    update::{CheckOutcome, Platform, UpdateError, UpdatePlan, Version},
+    update_client::UpdateClient,
     usage::UsageSnapshot,
     usage_client::{UsageClient, UsageError},
     workbuddy::{auto_write_after_proxy_start, is_installed, require_installed, WorkBuddyConfig},
@@ -31,12 +33,14 @@ use tokio::{
     net::TcpListener,
     sync::mpsc as tokio_mpsc,
     task::{JoinHandle, JoinSet},
-    time::{interval, timeout, MissedTickBehavior},
+    time::{interval, interval_at, timeout, Instant as TokioInstant, MissedTickBehavior},
 };
 use url::Url;
 
 use crate::{
-    app::{AppSnapshot, ProxyState, UiCmd, WorkerEvent, APP_VERSION, PROXY_TIMEOUT_SECS},
+    app::{
+        AppSnapshot, ProxyState, UiCmd, UpdateStatus, WorkerEvent, APP_VERSION, PROXY_TIMEOUT_SECS,
+    },
     client::{
         check_local_health, fetch_models_via_proxy, loopback_client, probe_active_provider,
         read_credential, write_credential,
@@ -48,6 +52,8 @@ use crate::{
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const USAGE_THROTTLE: Duration = Duration::from_secs(30);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+pub const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(20);
+pub const UPDATE_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
 pub type WakeUi = Arc<dyn Fn() + Send + Sync>;
 
@@ -66,18 +72,25 @@ enum InternalEvent {
     },
     TestConnectionFinished(Result<usize, String>),
     ProxyExited(Result<(), ServeError>),
+    UpdateChecked {
+        manual: bool,
+        result: Result<CheckOutcome, UpdateError>,
+    },
 }
 
 /// External clients and environment-derived dependencies injected into the
-/// background worker (extended by future features such as `UpdateClient`).
+/// background worker.
 pub struct WorkerDeps {
     pub usage_client: UsageClient,
+    pub update_client: UpdateClient,
 }
 
 impl WorkerDeps {
-    pub fn from_env(_env_map: &BTreeMap<String, String>) -> Self {
+    pub fn from_env(env_map: &BTreeMap<String, String>) -> Self {
+        let current = Version::parse(APP_VERSION).expect("APP_VERSION must be valid semver");
         Self {
             usage_client: UsageClient::new(),
+            update_client: UpdateClient::from_env(env_map, current),
         }
     }
 }
@@ -161,6 +174,7 @@ struct WorkerState {
     internal_tx: tokio_mpsc::UnboundedSender<InternalEvent>,
     loopback: reqwest::Client,
     usage_client: UsageClient,
+    update_client: UpdateClient,
     config_store: ConfigStore,
     settings: Settings,
     snapshot: AppSnapshot,
@@ -169,6 +183,8 @@ struct WorkerState {
     last_usage_attempt: Option<Instant>,
     usage_in_flight: bool,
     probe_in_flight: bool,
+    update_plan: Option<UpdatePlan>,
+    update_in_flight: bool,
 }
 
 impl WorkerState {
@@ -679,6 +695,84 @@ impl WorkerState {
         }
     }
 
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.update_in_flight {
+            return;
+        }
+        if manual && matches!(self.snapshot.update, UpdateStatus::Available { .. }) {
+            if let Some(plan) = self.update_plan.as_ref() {
+                self.emit(WorkerEvent::Notice {
+                    title: "检查更新".to_string(),
+                    message: format!(
+                        "发现新版本 v{}（{}）",
+                        plan.release.version, plan.asset.name
+                    ),
+                    is_error: false,
+                });
+                return;
+            }
+        }
+
+        self.update_in_flight = true;
+        self.snapshot.update = UpdateStatus::Checking;
+        self.emit_snapshot();
+
+        let client = self.update_client.clone();
+        let internal_tx = self.internal_tx.clone();
+        self.bg_tasks.spawn(async move {
+            let result = client.check(&Platform::WindowsX64).await;
+            let _ = internal_tx.send(InternalEvent::UpdateChecked { manual, result });
+        });
+    }
+
+    fn handle_update_checked(&mut self, manual: bool, result: Result<CheckOutcome, UpdateError>) {
+        self.update_in_flight = false;
+        match result {
+            Ok(CheckOutcome::Available(plan)) => {
+                let version = plan.release.version.to_string();
+                let asset_name = plan.asset.name.clone();
+                self.update_plan = Some(*plan);
+                self.snapshot.update = UpdateStatus::Available {
+                    version: version.clone(),
+                };
+                self.log.write(&format!("发现新版本：v{version}"));
+                self.emit_snapshot();
+                if manual {
+                    self.emit(WorkerEvent::Notice {
+                        title: "检查更新".to_string(),
+                        message: format!("发现新版本 v{version}（{asset_name}）"),
+                        is_error: false,
+                    });
+                }
+            }
+            Ok(CheckOutcome::UpToDate { .. }) => {
+                self.update_plan = None;
+                self.snapshot.update = UpdateStatus::Idle;
+                self.emit_snapshot();
+                if manual {
+                    self.emit(WorkerEvent::Notice {
+                        title: "检查更新".to_string(),
+                        message: format!("已是最新版本（v{APP_VERSION}）"),
+                        is_error: false,
+                    });
+                }
+            }
+            Err(error) => {
+                self.update_plan = None;
+                self.snapshot.update = UpdateStatus::Idle;
+                self.log.write(&format!("检查更新失败：{error}"));
+                self.emit_snapshot();
+                if manual {
+                    self.emit(WorkerEvent::Notice {
+                        title: "检查更新失败".to_string(),
+                        message: error.to_string(),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+    }
+
     async fn shutdown(&mut self) {
         self.bg_tasks.abort_all();
         self.stop_proxy().await;
@@ -715,6 +809,7 @@ async fn run_worker(
         internal_tx,
         loopback: loopback_client(),
         usage_client: deps.usage_client,
+        update_client: deps.update_client,
         config_store,
         settings,
         snapshot,
@@ -723,6 +818,8 @@ async fn run_worker(
         last_usage_attempt: None,
         usage_in_flight: false,
         probe_in_flight: false,
+        update_plan: None,
+        update_in_flight: false,
     };
 
     state.log.write(&format!("Go for Buddy 启动 {APP_VERSION}"));
@@ -736,6 +833,9 @@ async fn run_worker(
     let mut usage_tick = interval(USAGE_POLL_INTERVAL);
     usage_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     usage_tick.tick().await;
+
+    let mut update_tick = interval_at(TokioInstant::now() + UPDATE_INITIAL_DELAY, UPDATE_INTERVAL);
+    update_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -834,6 +934,9 @@ async fn run_worker(
                     UiCmd::SaveApiKey { key, test_after } => {
                         state.handle_save_api_key(key, test_after).await;
                     }
+                    UiCmd::CheckUpdate { manual } => {
+                        state.spawn_update_check(manual);
+                    }
                     UiCmd::Shutdown => {
                         state.shutdown().await;
                         break;
@@ -886,11 +989,17 @@ async fn run_worker(
                         state.snapshot.last_check = Some(Utc::now());
                         state.emit_snapshot();
                     }
+                    InternalEvent::UpdateChecked { manual, result } => {
+                        state.handle_update_checked(manual, result);
+                    }
                 }
             }
             Some(_) = state.bg_tasks.join_next(), if !state.bg_tasks.is_empty() => {}
             _ = usage_tick.tick() => {
                 state.spawn_usage_refresh(true).await;
+            }
+            _ = update_tick.tick() => {
+                state.spawn_update_check(false);
             }
         }
     }
@@ -927,6 +1036,147 @@ mod tests {
             "GOFORBUDDY_UPDATE_API".to_string(),
             "http://127.0.0.1:18080/releases/latest".to_string(),
         );
-        let _deps = WorkerDeps::from_env(&env_map);
+        let deps = WorkerDeps::from_env(&env_map);
+        let _client = deps.update_client;
+        assert_eq!(UPDATE_INITIAL_DELAY, Duration::from_secs(20));
+        assert_eq!(UPDATE_INTERVAL, Duration::from_secs(12 * 3600));
+    }
+
+    #[tokio::test]
+    async fn update_check_state_transitions_and_single_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ResolvedPaths {
+            config_dir: dir.path().join("config"),
+            log_dir: dir.path().join("logs"),
+            workbuddy_models_path: dir.path().join("workbuddy/models.json"),
+        };
+        let mut log_sink =
+            crate::log_sink::LogSink::spawn(paths.log_dir.join("test.log"), Vec::new());
+        let log = log_sink.handle();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let (internal_tx, _internal_rx) = tokio_mpsc::unbounded_channel();
+        let wake_ui: WakeUi = Arc::new(|| {});
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "GOFORBUDDY_UPDATE_API".to_string(),
+            "http://example.com/blocked".to_string(),
+        );
+        let deps = WorkerDeps::from_env(&env_map);
+
+        let mut state = WorkerState {
+            config_store: ConfigStore::new(paths.config_dir.clone(), 8787),
+            paths,
+            port: 8787,
+            log,
+            event_tx,
+            wake_ui,
+            internal_tx,
+            loopback: loopback_client(),
+            usage_client: deps.usage_client,
+            update_client: deps.update_client,
+            settings: Settings::default(),
+            snapshot: AppSnapshot::initial(8787, true, false),
+            proxy_task: None,
+            bg_tasks: JoinSet::new(),
+            last_usage_attempt: None,
+            usage_in_flight: false,
+            probe_in_flight: false,
+            update_plan: None,
+            update_in_flight: false,
+        };
+
+        let sample_plan = goforbuddy_core::update::UpdatePlan {
+            release: goforbuddy_core::update::ReleaseInfo {
+                tag: "v0.5.0".to_string(),
+                version: goforbuddy_core::update::Version::parse("0.5.0").unwrap(),
+                notes: "bug fixes".to_string(),
+                html_url: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0"
+                    .to_string(),
+                assets: vec![],
+            },
+            asset: goforbuddy_core::update::ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "https://github.com/a.zip".to_string(),
+                size: 100,
+            },
+            checksums: goforbuddy_core::update::ReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                download_url: "https://github.com/SHA256SUMS.txt".to_string(),
+                size: 64,
+            },
+        };
+
+        // 1. Automatic check finds an available update: updates snapshot silently (no Notice).
+        state.update_in_flight = true;
+        state.handle_update_checked(
+            false,
+            Ok(goforbuddy_core::update::CheckOutcome::Available(Box::new(
+                sample_plan.clone(),
+            ))),
+        );
+        assert!(!state.update_in_flight);
+        assert_eq!(
+            state.snapshot.update,
+            crate::app::UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, WorkerEvent::Notice { .. })));
+
+        // 2. Manual click when already Available emits Notice without re-fetching.
+        state.spawn_update_check(true);
+        assert!(!state.update_in_flight);
+        assert!(state.bg_tasks.is_empty());
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: false, .. } if message.contains("v0.5.0")
+        )));
+
+        // 3. Single-flight: while update_in_flight is true, spawn_update_check does nothing.
+        state.update_in_flight = true;
+        state.spawn_update_check(true);
+        assert!(state.bg_tasks.is_empty());
+
+        // 4. UpToDate manual emits exact Notice and resets to Idle.
+        state.handle_update_checked(
+            true,
+            Ok(goforbuddy_core::update::CheckOutcome::UpToDate {
+                latest: goforbuddy_core::update::Version::parse(APP_VERSION).unwrap(),
+            }),
+        );
+        assert_eq!(state.snapshot.update, crate::app::UpdateStatus::Idle);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        let expected_msg = format!("已是最新版本（v{APP_VERSION}）");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: false, .. } if message == &expected_msg
+        )));
+
+        // 5. Automatic error logs silently without Notice; manual error emits error Notice.
+        state.update_in_flight = true;
+        state.handle_update_checked(
+            false,
+            Err(goforbuddy_core::update::UpdateError::RateLimited),
+        );
+        assert_eq!(state.snapshot.update, crate::app::UpdateStatus::Idle);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, WorkerEvent::Notice { .. })));
+
+        state.update_in_flight = true;
+        state.handle_update_checked(true, Err(goforbuddy_core::update::UpdateError::RateLimited));
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: true, .. } if message == "GitHub 接口限流，请稍后再试"
+        )));
+
+        log_sink.shutdown();
     }
 }
