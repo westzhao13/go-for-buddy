@@ -16,6 +16,7 @@ struct UnitTests {
         StatusIconTests.run()
         UsageClientTests.run()
         UpdateCheckTests.run()
+        UpdaterTests.run()
 
         if Assert.failures.isEmpty {
             print("✅ unit tests passed")

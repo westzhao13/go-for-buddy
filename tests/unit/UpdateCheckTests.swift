@@ -21,6 +21,10 @@ enum UpdateCheckTests {
         testFetchLatestRejectsInsecureRedirects(fixtures)
         testFetchLatestRejectsInsecureInitialURL()
         testFetchLatestRedactsNetworkError()
+        testDownloadVerifiedSuccessAndThrottledProgress()
+        testDownloadChecksumMismatchDeletesPartAndMissingHashSkipsPackage()
+        testDownloadRejectsOversizedChecksumsAndPackage()
+        testDownloadRejectsNon200StatusAndRedirects()
     }
 
     private static func fixtureURL() -> URL {
@@ -447,11 +451,307 @@ enum UpdateCheckTests {
             }
         }
     }
+
+    private static func makeTestPlan(
+        assetURL: URL = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg")!,
+        checksumsURL: URL = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt")!,
+        assetName: String = "GoForBuddy-0.5.0-arm64.dmg"
+    ) -> UpdatePlan {
+        let asset = ReleaseAsset(name: assetName, downloadURL: assetURL, size: 1000)
+        let checksums = ReleaseAsset(name: "SHA256SUMS.txt", downloadURL: checksumsURL, size: 120)
+        let release = ReleaseInfo(
+            tag: "v0.5.0",
+            version: AppVersion("0.5.0")!,
+            notes: "notes",
+            htmlURL: URL(string: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0"),
+            assets: [asset, checksums]
+        )
+        return UpdatePlan(release: release, asset: asset, checksums: checksums)
+    }
+
+    private static func syncDownload(
+        _ plan: UpdatePlan,
+        into dir: URL,
+        allowLoopbackHTTP: Bool = false,
+        maxPackageBytes: Int64 = Int64(UpdateCheck.maxPackageBytes)
+    ) -> (result: Result<URL, UpdateError>, progressEvents: [Int?]) {
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var progressEvents: [Int?] = []
+        var captured: Result<URL, UpdateError> = .failure(.network("timeout"))
+        UpdateCheck.download(
+            plan,
+            into: dir,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxPackageBytes: maxPackageBytes,
+            progress: { value in
+                lock.lock()
+                progressEvents.append(value)
+                lock.unlock()
+            },
+            completion: { result in
+                captured = result
+                sem.signal()
+            }
+        )
+        _ = sem.wait(timeout: .now() + 5)
+        return (captured, progressEvents)
+    }
+
+    private static func testDownloadVerifiedSuccessAndThrottledProgress() {
+        withStubProtocol {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("goforbuddy-dl-ok-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let payload = Data((0..<1000).map { UInt8($0 % 251) })
+            let tmpHashFile = dir.appendingPathComponent("ref.bin")
+            try! payload.write(to: tmpHashFile)
+            let expectedHash = try! UpdateCheck.sha256Hex(fileAt: tmpHashFile)
+            try? FileManager.default.removeItem(at: tmpHashFile)
+
+            let plan = makeTestPlan()
+            let checksumsText = "\(expectedHash)  \(plan.asset.name)\n"
+            // 拆成 200 个 5 字节块（每块 0.5%），验证进度节流（相邻百分比至少变化 1%）
+            var chunks: [Data] = []
+            for offset in stride(from: 0, to: payload.count, by: 5) {
+                chunks.append(payload[offset..<min(offset + 5, payload.count)])
+            }
+
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                if req.url == plan.asset.downloadURL {
+                    return .streamed(
+                        status: 200,
+                        headers: ["Content-Length": "\(payload.count)"],
+                        chunks: chunks
+                    )
+                }
+                return .data(status: 404, body: Data())
+            }
+
+            let (result, events) = syncDownload(plan, into: dir)
+            switch result {
+            case .success(let fileURL):
+                Assert.eq(fileURL.lastPathComponent, plan.asset.name, "下载完成后文件名正确")
+                Assert.eq(try? Data(contentsOf: fileURL), payload, "下载内容与原始字节一致")
+                let partURL = dir.appendingPathComponent(plan.asset.name + ".part")
+                Assert.isFalse(FileManager.default.fileExists(atPath: partURL.path), "成功后不应残留 .part")
+            case .failure(let error):
+                Assert.isTrue(false, "合法下载不应失败：\(error)")
+            }
+
+            let percents = events.compactMap { $0 }
+            Assert.isTrue(!percents.isEmpty, "应至少回调一次百分比进度")
+            Assert.isTrue(percents.count <= 101, "节流后进度回调不应超过 101 次，实际 \(percents.count)")
+            for i in 1..<percents.count {
+                Assert.isTrue(percents[i] - percents[i - 1] >= 1, "相邻进度回调应至少增长 1%")
+            }
+            Assert.eq(percents.last, 100, "最终进度应达到 100%")
+
+            // 未知总大小（无 Content-Length）时，nil 进度最多回调一次
+            let unknownDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("goforbuddy-dl-unknown-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: unknownDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: unknownDir) }
+
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                return .streamed(status: 200, headers: [:], chunks: chunks)
+            }
+            let (unknownResult, unknownEvents) = syncDownload(plan, into: unknownDir)
+            if case .failure(let err) = unknownResult {
+                Assert.isTrue(false, "未知长度下载不应失败：\(err)")
+            }
+            let nilCount = unknownEvents.filter { $0 == nil }.count
+            Assert.isTrue(nilCount <= 1, "未知总大小时 nil 进度最多回调一次，实际 \(nilCount)")
+        }
+    }
+
+    private static func testDownloadChecksumMismatchDeletesPartAndMissingHashSkipsPackage() {
+        withStubProtocol {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("goforbuddy-dl-badsum-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let plan = makeTestPlan()
+            let wrongHash = String(repeating: "0", count: 64)
+            let checksumsText = "\(wrongHash)  \(plan.asset.name)\n"
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                return .data(status: 200, body: Data("tampered-dmg-bytes".utf8))
+            }
+
+            let (mismatchResult, _) = syncDownload(plan, into: dir)
+            Assert.eq(mismatchResult, .failure(.checksumMismatch), "SHA-256 不匹配应返回 checksumMismatch")
+            Assert.isFalse(
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name + ".part").path),
+                "校验失败应删除 .part"
+            )
+            Assert.isFalse(
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name).path),
+                "校验失败不应生成最终文件"
+            )
+
+            // SHA256SUMS.txt 中缺少目标资产条目时，应在下载安装包前直接失败
+            UpdateStubURLProtocol.recordedRequests = []
+            let otherHash = String(repeating: "a", count: 64)
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data("\(otherHash)  other.dmg\n".utf8))
+                }
+                return .data(status: 200, body: Data("should-not-download".utf8))
+            }
+            let (missingEntryResult, _) = syncDownload(plan, into: dir)
+            Assert.eq(missingEntryResult, .failure(.checksumMismatch), "校验清单缺少目标条目应失败")
+            Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 1, "校验清单缺条目不应发起安装包下载请求")
+        }
+    }
+
+    private static func testDownloadRejectsOversizedChecksumsAndPackage() {
+        withStubProtocol {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("goforbuddy-dl-large-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let plan = makeTestPlan()
+            let validHash = String(repeating: "b", count: 64)
+            let checksumsText = "\(validHash)  \(plan.asset.name)\n"
+
+            // 1. 校验清单超过 64 KB（chunked 无 Content-Length）
+            let oversizedSums = Data(repeating: 0x41, count: UpdateCheck.maxChecksumsBytes + 1)
+            UpdateStubURLProtocol.recordedRequests = []
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .streamed(status: 200, headers: [:], chunks: [oversizedSums])
+                }
+                return .data(status: 200, body: Data("should-not-run".utf8))
+            }
+            let (sumsLargeResult, _) = syncDownload(plan, into: dir)
+            Assert.eq(sumsLargeResult, .failure(.tooLarge), "超过 64 KB 的 SHA256SUMS.txt 应返回 tooLarge")
+            Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 1, "校验清单超限不应发起安装包下载")
+
+            // 2. 安装包 Content-Length 超过 100 MB
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                return .streamed(
+                    status: 200,
+                    headers: ["Content-Length": "\(UpdateCheck.maxPackageBytes + 1)"],
+                    chunks: [Data(repeating: 0x01, count: 64)]
+                )
+            }
+            let (knownLargeResult, _) = syncDownload(plan, into: dir)
+            Assert.eq(knownLargeResult, .failure(.tooLarge), "已知长度超 100 MB 应返回 tooLarge")
+            Assert.isFalse(
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name + ".part").path),
+                "超限失败不应残留 .part"
+            )
+
+            // 3. chunked 未知总长度（无 Content-Length），实际接收字节超限
+            let chunkedParts = [
+                Data(repeating: 0x02, count: 400),
+                Data(repeating: 0x03, count: 400),
+                Data(repeating: 0x04, count: 400),
+            ]
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                return .streamed(status: 200, headers: [:], chunks: chunkedParts)
+            }
+            let (chunkedLargeResult, _) = syncDownload(plan, into: dir, maxPackageBytes: 1024)
+            Assert.eq(chunkedLargeResult, .failure(.tooLarge), "chunked 未知长度实际超限应返回 tooLarge")
+            Assert.isFalse(
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name + ".part").path),
+                "chunked 超限失败不应残留 .part"
+            )
+            Assert.isFalse(
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name).path),
+                "chunked 超限失败不应生成最终文件"
+            )
+        }
+    }
+
+    private static func testDownloadRejectsNon200StatusAndRedirects() {
+        withStubProtocol {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("goforbuddy-dl-err-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let plan = makeTestPlan()
+            let validHash = String(repeating: "c", count: 64)
+            let checksumsText = "\(validHash)  \(plan.asset.name)\n"
+
+            // 1. 安装包 HTTP 404 / 500 / 429
+            for (status, expected): (Int, UpdateError) in [
+                (404, .noRelease),
+                (500, .http(500)),
+                (429, .rateLimited),
+            ] {
+                UpdateStubURLProtocol.handler = { req in
+                    if req.url == plan.checksums.downloadURL {
+                        return .data(status: 200, body: Data(checksumsText.utf8))
+                    }
+                    return .data(status: status, body: Data("error".utf8))
+                }
+                let (res, _) = syncDownload(plan, into: dir)
+                Assert.eq(res, .failure(expected), "安装包 HTTP \(status) 应返回 \(expected)")
+                Assert.isFalse(
+                    FileManager.default.fileExists(atPath: dir.appendingPathComponent(plan.asset.name + ".part").path),
+                    "HTTP \(status) 不应残留 .part"
+                )
+            }
+
+            // 2. 安装包 HTTPS -> HTTP 重定向降级必须被拒绝（即使在覆盖模式）
+            UpdateStubURLProtocol.recordedRequests = []
+            let downgradeTarget = URL(string: "http://127.0.0.1:9000/pkg.dmg")!
+            UpdateStubURLProtocol.handler = { req in
+                if req.url == plan.checksums.downloadURL {
+                    return .data(status: 200, body: Data(checksumsText.utf8))
+                }
+                if req.url == plan.asset.downloadURL {
+                    return .redirect(status: 302, location: downgradeTarget)
+                }
+                return .data(status: 200, body: Data("should-not-follow".utf8))
+            }
+            let (downgraded, _) = syncDownload(plan, into: dir, allowLoopbackHTTP: true)
+            Assert.eq(
+                downgraded,
+                .failure(.insecureURL(downgradeTarget.absoluteString)),
+                "安装包 HTTPS -> HTTP 重定向降级应返回 insecureURL"
+            )
+            Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 2, "降级重定向不应发出第三跳请求")
+
+            // 3. 初始 URL 不合法时不发起任何请求
+            UpdateStubURLProtocol.recordedRequests = []
+            let insecurePlan = makeTestPlan(assetURL: URL(string: "http://evil.example.com/pkg.dmg")!)
+            let (insecureRes, _) = syncDownload(insecurePlan, into: dir, allowLoopbackHTTP: true)
+            Assert.eq(
+                insecureRes,
+                .failure(.insecureURL("http://evil.example.com/pkg.dmg")),
+                "非法初始安装包 URL 应直接拒绝"
+            )
+            Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 0, "非法初始 URL 不应发起任何请求")
+        }
+    }
 }
 
 private final class UpdateStubURLProtocol: URLProtocol {
     enum StubResponse {
         case data(status: Int, body: Data)
+        case streamed(status: Int, headers: [String: String], chunks: [Data])
         case redirect(status: Int, location: URL)
         case error(Error)
     }
@@ -459,6 +759,8 @@ private final class UpdateStubURLProtocol: URLProtocol {
     static let lock = NSLock()
     static var handler: ((URLRequest) -> StubResponse)?
     static var recordedRequests: [URLRequest] = []
+    private let stopLock = NSLock()
+    private var isStopped = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -485,6 +787,27 @@ private final class UpdateStubURLProtocol: URLProtocol {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)
+        case .streamed(let status, let headers, let chunks):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                stopLock.lock()
+                let stopped = isStopped
+                stopLock.unlock()
+                if stopped { return }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            stopLock.lock()
+            let stopped = isStopped
+            stopLock.unlock()
+            if !stopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
         case .redirect(let status, let location):
             let response = HTTPURLResponse(
                 url: url,
@@ -500,5 +823,9 @@ private final class UpdateStubURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stopLock.lock()
+        isStopped = true
+        stopLock.unlock()
+    }
 }
