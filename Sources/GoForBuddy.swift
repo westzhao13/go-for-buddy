@@ -280,6 +280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var manualWriteItem: NSMenuItem!
     private var restoreItem: NSMenuItem!
     private var autoWriteItem: NSMenuItem!
+    private var updateItem: NSMenuItem!
+    private var updateState: UpdateMenuState = .idle
+    private var updatePlan: UpdatePlan?
+    private var updateInFlight = false
+    private var promptingUpdate = false
+    private var updateTimer: Timer?
+    private var lastHealthOK: Bool?
     private var busy = false
     private var timer: Timer?
     private let proxy = ProxyManager()
@@ -345,6 +352,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         usageTimer.tolerance = 30
         RunLoop.main.add(usageTimer, forMode: .common)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.checkForUpdates(manual: false)
+        }
+        let updateTimer = Timer(timeInterval: 12 * 3600, repeats: true) { [weak self] _ in
+            self?.checkForUpdates(manual: false)
+        }
+        updateTimer.tolerance = 300
+        RunLoop.main.add(updateTimer, forMode: .common)
+        self.updateTimer = updateTimer
     }
 
     private func buildMenu() {
@@ -359,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installMenu() {
         guard let statusItem = statusItem else { return }
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
 
         usageItem = disabledItem("用量")
@@ -371,24 +389,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         startItem = NSMenuItem(title: "启动代理", action: #selector(startProxy), keyEquivalent: "s")
         startItem.target = self
+        startItem.isEnabled = !(lastHealthOK ?? false)
         menu.addItem(startItem)
 
         stopItem = NSMenuItem(title: "停止代理", action: #selector(stopProxy), keyEquivalent: "")
         stopItem.target = self
+        stopItem.isEnabled = lastHealthOK ?? false
         menu.addItem(stopItem)
 
         probeItem = NSMenuItem(title: "拉取并测试模型", action: #selector(runProbe), keyEquivalent: "t")
         probeItem.target = self
+        probeItem.isEnabled = !busy
         menu.addItem(probeItem)
 
         let configItem = NSMenuItem(title: "配置管理", action: nil, keyEquivalent: "")
         let configMenu = NSMenu()
+        configMenu.autoenablesItems = false
         manualWriteItem = NSMenuItem(
             title: "手动写入 WorkBuddy 配置…",
             action: #selector(writeWorkBuddy),
             keyEquivalent: ""
         )
         manualWriteItem.target = self
+        manualWriteItem.isEnabled = !busy
         configMenu.addItem(manualWriteItem)
 
         restoreItem = NSMenuItem(
@@ -469,6 +492,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(logs)
 
         menu.addItem(.separator())
+        updateItem = NSMenuItem(
+            title: updateState.title,
+            action: #selector(checkOrInstallUpdate),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        updateItem.isEnabled = updateState.isEnabled
+        menu.addItem(updateItem)
         let about = NSMenuItem(title: "Go for Buddy \(Const.version)", action: nil, keyEquivalent: "")
         about.isEnabled = false
         menu.addItem(about)
@@ -663,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ? "代理：未运行（\(health.detail)）· \(stamp)"
                     : "代理：未启动（未安装 WorkBuddy）· \(stamp)"
         }
+        lastHealthOK = health.ok
         startItem.isEnabled = !health.ok
         stopItem.isEnabled = health.ok
     }
@@ -1002,6 +1034,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openLogs() {
         Log.ensureDir()
         NSWorkspace.shared.open(URL(fileURLWithPath: Const.logDir))
+    }
+
+    private func applyUpdateState(_ state: UpdateMenuState) {
+        updateState = state
+        updateItem?.title = state.title
+        updateItem?.isEnabled = state.isEnabled
+    }
+
+    @objc private func checkOrInstallUpdate() {
+        guard !updateInFlight, !promptingUpdate else { return }
+        if let plan = updatePlan {
+            handleAvailableUpdate(plan)
+            return
+        }
+        checkForUpdates(manual: true)
+    }
+
+    private func checkForUpdates(manual: Bool) {
+        guard !updateInFlight, !promptingUpdate else { return }
+        guard let current = AppVersion(Const.version) else {
+            Log.write("检查更新失败：当前版本号无效（\(Const.version)）")
+            if manual {
+                showHUDMessage("✕ 检查更新失败：当前版本号无效", ok: false)
+            }
+            return
+        }
+
+        updateInFlight = true
+        applyUpdateState(.checking)
+
+        UpdateCheck.fetchLatest { [weak self] result in
+            let evaluated = result.flatMap { release in
+                UpdateCheck.evaluate(
+                    current: current,
+                    release: release,
+                    arch: UpdateCheck.currentArch
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.updateInFlight = false
+                switch evaluated {
+                case .success(.available(let plan)):
+                    self.updatePlan = plan
+                    let version = plan.release.version.description
+                    self.applyUpdateState(.available(version))
+                    Log.write("检查更新：发现新版本 v\(version)")
+                    if manual {
+                        self.handleAvailableUpdate(plan)
+                    }
+                case .success(.upToDate):
+                    self.updatePlan = nil
+                    self.applyUpdateState(.idle)
+                    if manual {
+                        self.showHUDMessage("✓ 已是最新版本（v\(current.description)）", ok: true)
+                    }
+                case .failure(let error):
+                    self.updatePlan = nil
+                    self.applyUpdateState(.idle)
+                    Log.write("检查更新失败：\(error)")
+                    if manual {
+                        self.showHUDMessage("✕ 检查更新失败：\(error)", ok: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleAvailableUpdate(_ plan: UpdatePlan) {
+        let version = plan.release.version.description
+        showHUDMessage("✓ 发现新版本 v\(version)（升级功能将在下一切片接入）", ok: true)
     }
 
     @objc private func quit() {
