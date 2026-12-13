@@ -15,6 +15,7 @@ chrono.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "signal"] }
 url.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { workspace = true, features = ["native-tls", "system-proxy"] }

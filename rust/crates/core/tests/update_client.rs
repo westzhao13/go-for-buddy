@@ -13,11 +13,20 @@ use axum::{
     Router,
 };
 use goforbuddy_core::{
-    update::{CheckOutcome, Platform, UpdateError, Version, CHECKSUMS_ASSET, RELEASES_API_ENV},
-    update_client::{UpdateClient, MAX_RELEASE_BYTES},
+    update::{
+        CheckOutcome, Platform, ReleaseAsset, ReleaseInfo, UpdateError, UpdatePlan, Version,
+        CHECKSUMS_ASSET, RELEASES_API_ENV,
+    },
+    update_client::{
+        UpdateClient, DOWNLOAD_TIMEOUT, MAX_CHECKSUMS_BYTES, MAX_PACKAGE_BYTES, MAX_RELEASE_BYTES,
+    },
 };
 use serde_json::Value;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
 use url::Url;
 
 const UPDATE_FIXTURE_RELATIVE_PATH: &str = "tests/contracts/update_fixtures.json";
@@ -295,4 +304,381 @@ async fn oversized_release_body_maps_to_too_large() {
         .expect_err("oversized release payload must fail");
 
     assert_eq!(err, UpdateError::TooLarge);
+}
+
+const SAMPLE_ASSET_NAME: &str = "GoForBuddy-0.5.0-windows-x64-portable.zip";
+const SAMPLE_PACKAGE_BYTES: &[u8] = b"package-bytes";
+const SAMPLE_PACKAGE_SHA256: &str =
+    "9d7ec3059a3be4a437e8028d9a498f2fd4adfa7183af52ecc712704ee1dc8260";
+
+struct RoutedState {
+    routes: BTreeMap<String, MockReply>,
+    requests: Mutex<Vec<CapturedRequest>>,
+}
+
+struct RoutedServer {
+    base_url: String,
+    state: Arc<RoutedState>,
+    task: JoinHandle<()>,
+}
+
+impl RoutedServer {
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.state.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for RoutedServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_routed_server(routes: BTreeMap<String, MockReply>) -> RoutedServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = Arc::new(RoutedState {
+        routes,
+        requests: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .fallback(handle_routed_request)
+        .with_state(Arc::clone(&state));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    RoutedServer {
+        base_url: format!("http://127.0.0.1:{}", address.port()),
+        state,
+        task,
+    }
+}
+
+async fn handle_routed_request(
+    State(state): State<Arc<RoutedState>>,
+    request: Request<Body>,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let path = parts.uri.path().to_string();
+    state.requests.lock().unwrap().push(CapturedRequest {
+        method: parts.method.to_string(),
+        path: path.clone(),
+        accept: header_value(&parts.headers, header::ACCEPT),
+        user_agent: header_value(&parts.headers, header::USER_AGENT),
+    });
+
+    let Some(reply) = state.routes.get(&path) else {
+        return (StatusCode::NOT_FOUND, Body::empty()).into_response();
+    };
+    if let Some(location) = &reply.location {
+        return (
+            reply.status,
+            [(header::LOCATION, location.clone())],
+            Body::empty(),
+        )
+            .into_response();
+    }
+
+    (reply.status, Body::from(reply.body.clone())).into_response()
+}
+
+struct RawHttpServer {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl Drop for RawHttpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_raw_http_server(raw_response: Vec<u8>, hold_open: bool) -> RawHttpServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let resp = raw_response.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream.write_all(&resp).await;
+                let _ = stream.flush().await;
+                if hold_open {
+                    let _ = stream.read(&mut req_buf).await;
+                } else {
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    RawHttpServer {
+        base_url: format!("http://127.0.0.1:{}", address.port()),
+        task,
+    }
+}
+
+fn sample_plan(checksums_url: String, asset_url: String) -> UpdatePlan {
+    UpdatePlan {
+        release: ReleaseInfo {
+            tag: "v0.5.0".to_string(),
+            version: Version::parse("0.5.0").unwrap(),
+            notes: "release notes".to_string(),
+            html_url: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0".to_string(),
+            assets: Vec::new(),
+        },
+        asset: ReleaseAsset {
+            name: SAMPLE_ASSET_NAME.to_string(),
+            download_url: asset_url,
+            size: SAMPLE_PACKAGE_BYTES.len() as u64,
+        },
+        checksums: ReleaseAsset {
+            name: CHECKSUMS_ASSET.to_string(),
+            download_url: checksums_url,
+            size: 128,
+        },
+    }
+}
+
+fn loopback_client(base_url: &str) -> UpdateClient {
+    let endpoint = Url::parse(&format!("{base_url}/releases/latest")).unwrap();
+    UpdateClient::with_endpoint(endpoint, Version::parse("0.4.2").unwrap(), true)
+}
+
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn download_verified_writes_file_when_checksum_matches() {
+    assert_eq!(DOWNLOAD_TIMEOUT.as_secs(), 300);
+    assert_eq!(MAX_CHECKSUMS_BYTES, 64 * 1024);
+    assert_eq!(MAX_PACKAGE_BYTES, 100 * 1024 * 1024);
+
+    let checksums_body = format!("{SAMPLE_PACKAGE_SHA256}  {SAMPLE_ASSET_NAME}\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, checksums_body.into_bytes()),
+    );
+    routes.insert(
+        format!("/assets/{SAMPLE_ASSET_NAME}"),
+        MockReply::json(StatusCode::OK, SAMPLE_PACKAGE_BYTES.to_vec()),
+    );
+    let server = spawn_routed_server(routes).await;
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut progress = Vec::new();
+    let path = loopback_client(&server.base_url)
+        .download_verified(&plan, dir.path(), |got, total| {
+            progress.push((got, total));
+        })
+        .await
+        .expect("download_verified must succeed when checksum matches");
+
+    assert_eq!(path, dir.path().join(SAMPLE_ASSET_NAME));
+    assert_eq!(fs::read(&path).unwrap(), SAMPLE_PACKAGE_BYTES);
+    assert_eq!(dir_entry_names(dir.path()), vec![SAMPLE_ASSET_NAME]);
+    assert_eq!(
+        progress.last().copied(),
+        Some((
+            SAMPLE_PACKAGE_BYTES.len() as u64,
+            Some(SAMPLE_PACKAGE_BYTES.len() as u64)
+        ))
+    );
+}
+
+#[tokio::test]
+async fn download_checksum_mismatch_deletes_file() {
+    let wrong_hash = "0".repeat(64);
+    let checksums_body = format!("{wrong_hash}  {SAMPLE_ASSET_NAME}\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, checksums_body.into_bytes()),
+    );
+    routes.insert(
+        format!("/assets/{SAMPLE_ASSET_NAME}"),
+        MockReply::json(StatusCode::OK, SAMPLE_PACKAGE_BYTES.to_vec()),
+    );
+    let server = spawn_routed_server(routes).await;
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("checksum mismatch must fail");
+
+    assert_eq!(err, UpdateError::ChecksumMismatch);
+    assert!(
+        dir_entry_names(dir.path()).is_empty(),
+        "temporary and target files must be removed on checksum mismatch"
+    );
+}
+
+#[tokio::test]
+async fn download_truncated_body_is_error_and_leaves_no_file() {
+    let checksums_body = format!("{SAMPLE_PACKAGE_SHA256}  {SAMPLE_ASSET_NAME}\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, checksums_body.into_bytes()),
+    );
+    let checksums_server = spawn_routed_server(routes).await;
+
+    let truncated_response =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789".to_vec();
+    let raw_server = spawn_raw_http_server(truncated_response, false).await;
+
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", checksums_server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", raw_server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&checksums_server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("truncated body must fail");
+
+    assert!(
+        matches!(err, UpdateError::Network(_)),
+        "expected UpdateError::Network, got {err:?}"
+    );
+    assert!(
+        dir_entry_names(dir.path()).is_empty(),
+        "truncated download must leave no files behind"
+    );
+}
+
+#[tokio::test]
+async fn download_rejects_oversized_content_length() {
+    let checksums_body = format!("{SAMPLE_PACKAGE_SHA256}  {SAMPLE_ASSET_NAME}\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, checksums_body.into_bytes()),
+    );
+    let checksums_server = spawn_routed_server(routes).await;
+
+    let oversized = MAX_PACKAGE_BYTES + 1;
+    let raw_response =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n")
+            .into_bytes();
+    let raw_server = spawn_raw_http_server(raw_response, true).await;
+
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", checksums_server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", raw_server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&checksums_server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("oversized content-length must be rejected");
+
+    assert_eq!(err, UpdateError::TooLarge);
+    assert!(dir_entry_names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn download_rejects_insecure_url() {
+    let server = spawn_routed_server(BTreeMap::new()).await;
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", server.base_url),
+        "http://example.com/x".to_string(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("insecure asset URL must be rejected before sending requests");
+
+    assert!(
+        matches!(err, UpdateError::InsecureUrl(ref url) if url == "http://example.com/x"),
+        "expected InsecureUrl, got {err:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "server must receive zero requests when any plan URL is insecure"
+    );
+    assert!(dir_entry_names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn download_rejects_https_to_http_redirect() {
+    let checksums_body = format!("{SAMPLE_PACKAGE_SHA256}  {SAMPLE_ASSET_NAME}\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, checksums_body.into_bytes()),
+    );
+    routes.insert(
+        format!("/assets/{SAMPLE_ASSET_NAME}"),
+        MockReply::redirect("http://example.com/evil.zip"),
+    );
+    let server = spawn_routed_server(routes).await;
+
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("redirect to disallowed HTTP URL must fail");
+
+    assert!(
+        matches!(err, UpdateError::InsecureUrl(ref url) if url.contains("http://example.com/evil.zip")),
+        "expected InsecureUrl pointing at redirect target, got {err:?}"
+    );
+    assert!(dir_entry_names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn download_missing_checksum_entry_skips_package_request() {
+    let other_checksum = format!("{SAMPLE_PACKAGE_SHA256}  other-file.zip\n");
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        format!("/assets/{CHECKSUMS_ASSET}"),
+        MockReply::json(StatusCode::OK, other_checksum.into_bytes()),
+    );
+    routes.insert(
+        format!("/assets/{SAMPLE_ASSET_NAME}"),
+        MockReply::json(StatusCode::OK, SAMPLE_PACKAGE_BYTES.to_vec()),
+    );
+    let server = spawn_routed_server(routes).await;
+
+    let plan = sample_plan(
+        format!("{}/assets/{CHECKSUMS_ASSET}", server.base_url),
+        format!("{}/assets/{SAMPLE_ASSET_NAME}", server.base_url),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&server.base_url)
+        .download_verified(&plan, dir.path(), |_, _| {})
+        .await
+        .expect_err("missing checksum entry must fail before downloading package");
+
+    assert_eq!(err, UpdateError::ChecksumMismatch);
+    let paths: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, vec![format!("/assets/{CHECKSUMS_ASSET}")]);
+    assert!(dir_entry_names(dir.path()).is_empty());
 }

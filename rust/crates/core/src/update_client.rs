@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, error::Error as StdError, io, time::Duration};
+use std::{
+    collections::BTreeMap,
+    error::Error as StdError,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use reqwest::{
     header::{ACCEPT, USER_AGENT},
@@ -9,13 +16,17 @@ use url::Url;
 use crate::{
     redact::Redactor,
     update::{
-        ensure_allowed_url, evaluate, parse_release, CheckOutcome, Platform, ReleaseInfo,
-        UpdateError, Version, DEFAULT_RELEASES_API, RELEASES_API_ENV,
+        ensure_allowed_url, evaluate, parse_checksums, parse_release, sha256_file_hex,
+        CheckOutcome, Platform, ReleaseInfo, UpdateError, UpdatePlan, Version,
+        DEFAULT_RELEASES_API, RELEASES_API_ENV,
     },
 };
 
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_RELEASE_BYTES: u64 = 512 * 1024;
+pub const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+pub const MAX_PACKAGE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Clone)]
@@ -99,16 +110,7 @@ impl UpdateClient {
             .await
             .map_err(|error| map_reqwest_error(&error))?;
 
-        let status = response.status();
-        if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(UpdateError::RateLimited);
-        }
-        if status == StatusCode::NOT_FOUND {
-            return Err(UpdateError::NoRelease);
-        }
-        if status != StatusCode::OK {
-            return Err(UpdateError::Http(status.as_u16()));
-        }
+        check_status(response.status())?;
 
         let data = read_bounded_body(response, MAX_RELEASE_BYTES).await?;
         parse_release(&data)
@@ -118,6 +120,133 @@ impl UpdateClient {
         let release = self.fetch_latest().await?;
         evaluate(self.current, release, platform)
     }
+
+    pub async fn download_verified(
+        &self,
+        plan: &UpdatePlan,
+        dir: &Path,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, UpdateError> {
+        ensure_allowed_url(&plan.checksums.download_url, self.allow_loopback_http)?;
+        ensure_allowed_url(&plan.asset.download_url, self.allow_loopback_http)?;
+
+        let user_agent = format!("GoForBuddy/{}", self.current);
+
+        let checksums_response = self
+            .http
+            .get(&plan.checksums.download_url)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .header(USER_AGENT, &user_agent)
+            .send()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
+        check_status(checksums_response.status())?;
+
+        let checksums_bytes = read_bounded_body(checksums_response, MAX_CHECKSUMS_BYTES).await?;
+        let checksums_text = String::from_utf8(checksums_bytes).map_err(|_| UpdateError::Decode)?;
+        let expected_hash = parse_checksums(&checksums_text)
+            .get(&plan.asset.name)
+            .cloned()
+            .ok_or(UpdateError::ChecksumMismatch)?;
+
+        let mut response = self
+            .http
+            .get(&plan.asset.download_url)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .header(USER_AGENT, &user_agent)
+            .send()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
+        check_status(response.status())?;
+
+        let total = response.content_length();
+        if total.is_some_and(|length| length > MAX_PACKAGE_BYTES) {
+            return Err(UpdateError::TooLarge);
+        }
+
+        fs::create_dir_all(dir).map_err(|error| UpdateError::Io(error.to_string()))?;
+        let part_path = dir.join(format!("{}.part", plan.asset.name));
+        let final_path = dir.join(&plan.asset.name);
+
+        let mut cleanup = PartCleanup::new(part_path.clone());
+        let downloaded = {
+            let mut file =
+                File::create(&part_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+            let mut downloaded: u64 = 0;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| map_reqwest_error(&error))?
+            {
+                let Some(next_total) = downloaded.checked_add(chunk.len() as u64) else {
+                    return Err(UpdateError::TooLarge);
+                };
+                if next_total > MAX_PACKAGE_BYTES {
+                    return Err(UpdateError::TooLarge);
+                }
+                file.write_all(&chunk)
+                    .map_err(|error| UpdateError::Io(error.to_string()))?;
+                downloaded = next_total;
+                on_progress(downloaded, total);
+            }
+            file.flush()
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            downloaded
+        };
+
+        if let Some(expected_len) = total {
+            if downloaded != expected_len {
+                return Err(UpdateError::Network(format!(
+                    "下载中断：已接收 {downloaded}/{expected_len} 字节"
+                )));
+            }
+        }
+
+        let actual_hash = sha256_file_hex(&part_path)?;
+        if actual_hash != expected_hash {
+            return Err(UpdateError::ChecksumMismatch);
+        }
+
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path);
+        }
+        fs::rename(&part_path, &final_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+        cleanup.disarm();
+        Ok(final_path)
+    }
+}
+
+struct PartCleanup(Option<PathBuf>);
+
+impl PartCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn check_status(status: StatusCode) -> Result<(), UpdateError> {
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(UpdateError::RateLimited);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err(UpdateError::NoRelease);
+    }
+    if status != StatusCode::OK {
+        return Err(UpdateError::Http(status.as_u16()));
+    }
+    Ok(())
 }
 
 async fn read_bounded_body(
@@ -186,6 +315,61 @@ mod tests {
         assert!(matches!(
             override_non_loopback.fetch_latest().await,
             Err(UpdateError::InsecureUrl(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn download_verified_rejects_insecure_plan_urls_before_network() {
+        use crate::update::{ReleaseAsset, CHECKSUMS_ASSET};
+
+        let current = Version::parse("0.4.2").unwrap();
+        let client = UpdateClient::new(current);
+        let dir = tempfile::tempdir().unwrap();
+
+        let bad_asset = UpdatePlan {
+            release: ReleaseInfo {
+                tag: "v0.5.0".to_string(),
+                version: Version::parse("0.5.0").unwrap(),
+                notes: String::new(),
+                html_url: String::new(),
+                assets: Vec::new(),
+            },
+            asset: ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "http://example.com/pkg.zip".to_string(),
+                size: 10,
+            },
+            checksums: ReleaseAsset {
+                name: CHECKSUMS_ASSET.to_string(),
+                download_url: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt".to_string(),
+                size: 10,
+            },
+        };
+        assert!(matches!(
+            client
+                .download_verified(&bad_asset, dir.path(), |_, _| {})
+                .await,
+            Err(UpdateError::InsecureUrl(url)) if url == "http://example.com/pkg.zip"
+        ));
+
+        let bad_checksums = UpdatePlan {
+            checksums: ReleaseAsset {
+                name: CHECKSUMS_ASSET.to_string(),
+                download_url: "http://127.0.0.1:9999/SHA256SUMS.txt".to_string(),
+                size: 10,
+            },
+            asset: ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                size: 10,
+            },
+            ..bad_asset
+        };
+        assert!(matches!(
+            client
+                .download_verified(&bad_checksums, dir.path(), |_, _| {})
+                .await,
+            Err(UpdateError::InsecureUrl(url)) if url == "http://127.0.0.1:9999/SHA256SUMS.txt"
         ));
     }
 }
