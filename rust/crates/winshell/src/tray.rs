@@ -160,7 +160,6 @@ impl TrayController {
     }
 
     pub fn show_context_menu(
-        &self,
         hwnd: HWND,
         x: i32,
         y: i32,
