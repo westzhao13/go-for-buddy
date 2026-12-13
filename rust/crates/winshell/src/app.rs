@@ -25,6 +25,15 @@ pub enum ProxyState {
     ConfigError { message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    Available { version: String },
+    Downloading { percent: Option<u8> },
+    Installing,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub port: u16,
@@ -40,6 +49,7 @@ pub struct AppSnapshot {
     pub active_provider_id: String,
     pub last_notice: Option<String>,
     pub startup_enabled: bool,
+    pub update: UpdateStatus,
 }
 
 impl AppSnapshot {
@@ -58,6 +68,7 @@ impl AppSnapshot {
             active_provider_id: "opencode-go".to_string(),
             last_notice: None,
             startup_enabled,
+            update: UpdateStatus::Idle,
         }
     }
 
@@ -130,6 +141,57 @@ impl AppSnapshot {
         };
         truncate_utf16(&full, MAX_NOTIFY_TIP_UTF16)
     }
+
+    pub fn update_menu_text(&self) -> String {
+        match &self.update {
+            UpdateStatus::Idle => "检查更新…".to_string(),
+            UpdateStatus::Checking => "正在检查更新…".to_string(),
+            UpdateStatus::Available { version } => format!("立即升级到 v{version}…"),
+            UpdateStatus::Downloading { percent: Some(p) } => format!("下载更新 {p}%…"),
+            UpdateStatus::Downloading { percent: None } => "下载更新…".to_string(),
+            UpdateStatus::Installing => "正在安装更新…".to_string(),
+        }
+    }
+
+    pub fn update_menu_enabled(&self) -> bool {
+        matches!(
+            self.update,
+            UpdateStatus::Idle | UpdateStatus::Available { .. }
+        )
+    }
+}
+
+const UPDATE_NOTES_MAX_CHARS: usize = 600;
+const UPDATE_NOTES_MAX_LINES: usize = 12;
+
+pub fn update_prompt_text(version: &str, notes: &str) -> (String, String) {
+    let title = format!("升级到 v{version}？");
+    let intro = "升级会重启 Go for Buddy，代理会短暂中断；API Key、配置和缓存保留。";
+    let footer = "点击「是」开始升级。";
+
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return (title, format!("{intro}\n\n{footer}"));
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let lines_truncated = lines.len() > UPDATE_NOTES_MAX_LINES;
+    let joined = lines[..lines.len().min(UPDATE_NOTES_MAX_LINES)].join("\n");
+
+    let mut clipped = if joined.chars().count() > UPDATE_NOTES_MAX_CHARS {
+        let mut s: String = joined.chars().take(UPDATE_NOTES_MAX_CHARS).collect();
+        s.push('…');
+        s
+    } else if lines_truncated {
+        format!("{joined}…")
+    } else {
+        joined
+    };
+    if clipped.is_empty() {
+        clipped.push('…');
+    }
+
+    (title, format!("{intro}\n\n{clipped}\n\n{footer}"))
 }
 
 #[derive(Debug)]
@@ -147,6 +209,7 @@ pub enum UiCmd {
     OpenLogDir,
     LoadApiKey,
     SaveApiKey { key: String, test_after: bool },
+    CheckUpdate { manual: bool },
     Shutdown,
 }
 
@@ -613,5 +676,81 @@ mod tests {
             &rx_hang,
             Duration::from_millis(20)
         ));
+    }
+
+    #[test]
+    fn update_menu_text_matches_spec() {
+        let mut snap = AppSnapshot::initial(8787, true, false);
+        assert_eq!(snap.update, UpdateStatus::Idle);
+        assert_eq!(snap.update_menu_text(), "检查更新…");
+
+        snap.update = UpdateStatus::Checking;
+        assert_eq!(snap.update_menu_text(), "正在检查更新…");
+
+        snap.update = UpdateStatus::Available {
+            version: "0.5.0".to_string(),
+        };
+        assert_eq!(snap.update_menu_text(), "立即升级到 v0.5.0…");
+
+        snap.update = UpdateStatus::Downloading { percent: Some(42) };
+        assert_eq!(snap.update_menu_text(), "下载更新 42%…");
+
+        snap.update = UpdateStatus::Downloading { percent: None };
+        assert_eq!(snap.update_menu_text(), "下载更新…");
+
+        snap.update = UpdateStatus::Installing;
+        assert_eq!(snap.update_menu_text(), "正在安装更新…");
+    }
+
+    #[test]
+    fn update_menu_enabled_only_when_idle_or_available() {
+        let mut snap = AppSnapshot::initial(8787, true, false);
+        assert!(snap.update_menu_enabled());
+
+        snap.update = UpdateStatus::Checking;
+        assert!(!snap.update_menu_enabled());
+
+        snap.update = UpdateStatus::Available {
+            version: "0.5.0".to_string(),
+        };
+        assert!(snap.update_menu_enabled());
+
+        snap.update = UpdateStatus::Downloading { percent: Some(10) };
+        assert!(!snap.update_menu_enabled());
+
+        snap.update = UpdateStatus::Downloading { percent: None };
+        assert!(!snap.update_menu_enabled());
+
+        snap.update = UpdateStatus::Installing;
+        assert!(!snap.update_menu_enabled());
+    }
+
+    #[test]
+    fn update_prompt_text_truncates_chars_and_lines() {
+        let long_chars = "测".repeat(700);
+        let (title, body) = update_prompt_text("0.5.0", &long_chars);
+        assert_eq!(title, "升级到 v0.5.0？");
+        assert!(
+            body.starts_with("升级会重启 Go for Buddy，代理会短暂中断；API Key、配置和缓存保留。")
+        );
+        assert!(body.ends_with("点击「是」开始升级。"));
+        let expected_600 = format!("{}…", "测".repeat(600));
+        assert!(body.contains(&expected_600));
+        assert!(!body.contains(&"测".repeat(601)));
+
+        let twenty_lines = (1..=20)
+            .map(|i| format!("- 变更{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, body_lines) = update_prompt_text("0.5.0", &twenty_lines);
+        assert!(body_lines.contains("- 变更12…"));
+        assert!(!body_lines.contains("- 变更13"));
+        assert!(body_lines.ends_with("点击「是」开始升级。"));
+
+        let (_, body_empty) = update_prompt_text("0.5.0", "   \n  ");
+        assert_eq!(
+            body_empty,
+            "升级会重启 Go for Buddy，代理会短暂中断；API Key、配置和缓存保留。\n\n点击「是」开始升级。"
+        );
     }
 }
