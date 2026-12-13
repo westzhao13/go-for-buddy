@@ -14,9 +14,10 @@ use reqwest::{
 use url::Url;
 
 use crate::update::{
-    ensure_allowed_url, evaluate, parse_checksums, parse_release, redact_untrusted,
-    sha256_file_hex, CheckOutcome, Platform, ReleaseInfo, UpdateError, UpdatePlan, Version,
-    DEFAULT_RELEASES_API, RELEASES_API_ENV,
+    ensure_allowed_url, evaluate, parse_checksums, parse_expanded_assets, parse_release,
+    parse_web_tag, redact_untrusted, sha256_file_hex, CheckOutcome, Platform, ReleaseInfo,
+    UpdateError, UpdatePlan, Version, DEFAULT_RELEASES_API, DEFAULT_WEB_LATEST_URL,
+    RELEASES_API_ENV,
 };
 
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +30,7 @@ const MAX_REDIRECT_HOPS: usize = 10;
 #[derive(Clone)]
 pub struct UpdateClient {
     endpoint: Result<Url, String>,
+    web_fallback_latest_url: Option<Url>,
     current: Version,
     allow_loopback_http: bool,
     http: reqwest::Client,
@@ -38,7 +40,9 @@ impl UpdateClient {
     pub fn new(current: Version) -> Self {
         let endpoint =
             Url::parse(DEFAULT_RELEASES_API).expect("default releases API must be a valid URL");
-        Self::with_endpoint(endpoint, current, false)
+        let web_fallback =
+            Url::parse(DEFAULT_WEB_LATEST_URL).expect("default web releases URL must be valid");
+        Self::with_endpoint(endpoint, current, false).with_web_fallback(web_fallback)
     }
 
     pub fn with_endpoint(endpoint: Url, current: Version, allow_loopback_http: bool) -> Self {
@@ -75,10 +79,16 @@ impl UpdateClient {
 
         Self {
             endpoint: Ok(endpoint),
+            web_fallback_latest_url: None,
             current,
             allow_loopback_http,
             http,
         }
+    }
+
+    pub fn with_web_fallback(mut self, url: Url) -> Self {
+        self.web_fallback_latest_url = Some(url);
+        self
     }
 
     pub fn from_env(env: &BTreeMap<String, String>, current: Version) -> Self {
@@ -91,6 +101,7 @@ impl UpdateClient {
                 Ok(url) => Self::with_endpoint(url, current, true),
                 Err(_) => Self {
                     endpoint: Err(redact_untrusted(raw)),
+                    web_fallback_latest_url: None,
                     current,
                     allow_loopback_http: true,
                     http: reqwest::Client::new(),
@@ -117,10 +128,70 @@ impl UpdateClient {
             .await
             .map_err(|error| map_reqwest_error(&error))?;
 
+        match check_status(response.status()) {
+            Ok(()) => {
+                let data = read_bounded_body(response, MAX_RELEASE_BYTES).await?;
+                parse_release(&data)
+            }
+            Err(UpdateError::RateLimited) => {
+                if let Some(web_url) = &self.web_fallback_latest_url {
+                    self.fetch_latest_from_web(web_url).await
+                } else {
+                    Err(UpdateError::RateLimited)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn fetch_latest_from_web(&self, latest_url: &Url) -> Result<ReleaseInfo, UpdateError> {
+        ensure_allowed_url(latest_url.as_str(), self.allow_loopback_http)?;
+        let user_agent = format!("GoForBuddy/{}", self.current);
+
+        let response = self
+            .http
+            .get(latest_url.clone())
+            .timeout(CHECK_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, &user_agent)
+            .send()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
         check_status(response.status())?;
 
+        let final_url = response.url().as_str().to_string();
         let data = read_bounded_body(response, MAX_RELEASE_BYTES).await?;
-        parse_release(&data)
+        let (tag, version) = parse_web_tag(&data, Some(&final_url)).ok_or(UpdateError::Decode)?;
+
+        let expanded_url = latest_url
+            .join(&format!("expanded_assets/{tag}"))
+            .map_err(|_| UpdateError::Decode)?;
+        let html_url = latest_url
+            .join(&format!("tag/{tag}"))
+            .map_err(|_| UpdateError::Decode)?;
+        ensure_allowed_url(expanded_url.as_str(), self.allow_loopback_http)?;
+
+        let assets_response = self
+            .http
+            .get(expanded_url.clone())
+            .timeout(CHECK_TIMEOUT)
+            .header(USER_AGENT, &user_agent)
+            .send()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
+        check_status(assets_response.status())?;
+
+        let assets_bytes = read_bounded_body(assets_response, MAX_RELEASE_BYTES).await?;
+        let html = String::from_utf8(assets_bytes).map_err(|_| UpdateError::Decode)?;
+        let assets = parse_expanded_assets(&html, &tag, &expanded_url);
+
+        Ok(ReleaseInfo {
+            tag,
+            version,
+            notes: String::new(),
+            html_url: html_url.into(),
+            assets,
+        })
     }
 
     pub async fn check(&self, platform: &Platform) -> Result<CheckOutcome, UpdateError> {

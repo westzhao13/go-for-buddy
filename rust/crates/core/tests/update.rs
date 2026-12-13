@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use goforbuddy_core::update::{
-    ensure_allowed_url, evaluate, expected_asset_name, parse_checksums, parse_release,
-    sha256_file_hex, CheckOutcome, Platform, UpdateError, Version, CHECKSUMS_ASSET,
+    ensure_allowed_url, evaluate, expected_asset_name, parse_checksums, parse_expanded_assets,
+    parse_release, parse_web_tag, sha256_file_hex, CheckOutcome, Platform, UpdateError, Version,
+    CHECKSUMS_ASSET,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -344,5 +345,58 @@ fn insecure_url_error_redacts_embedded_secrets() {
     assert!(
         redacted.contains("token=<redacted>"),
         "expected token redaction marker: {redacted}"
+    );
+}
+
+#[test]
+fn parse_web_tag_supports_json_and_redirect_url() {
+    let from_json = parse_web_tag(
+        br#"{"id":1,"tag_name":"v0.5.0"}"#,
+        Some("https://github.com/westzhao13/go-for-buddy/releases/latest"),
+    )
+    .expect("json tag_name must parse");
+    assert_eq!(from_json.0, "v0.5.0");
+    assert_eq!(from_json.1, Version::parse("0.5.0").unwrap());
+
+    let from_url = parse_web_tag(
+        b"<html>release</html>",
+        Some("https://github.com/westzhao13/go-for-buddy/releases/tag/v0.6.1"),
+    )
+    .expect("redirect URL tag must parse");
+    assert_eq!(from_url.0, "v0.6.1");
+    assert_eq!(from_url.1, Version::parse("0.6.1").unwrap());
+}
+
+#[test]
+fn parse_expanded_assets_extracts_matching_tag_downloads() {
+    let html = r#"
+    <div>
+      <a href="/westzhao13/go-for-buddy/archive/refs/tags/v0.5.0.zip">src</a>
+      <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip" rel="nofollow">zip</a>
+      <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip">dup</a>
+      <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt?foo=1">sums</a>
+      <a href="/westzhao13/go-for-buddy/releases/download/v0.4.0/old.zip">other</a>
+    </div>
+    "#;
+    let base = url::Url::parse(
+        "https://github.com/westzhao13/go-for-buddy/releases/expanded_assets/v0.5.0",
+    )
+    .unwrap();
+    let assets = parse_expanded_assets(html, "v0.5.0", &base);
+    let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "GoForBuddy-0.5.0-windows-x64-portable.zip",
+            "SHA256SUMS.txt"
+        ]
+    );
+    assert_eq!(
+        assets[0].download_url,
+        "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip"
+    );
+    assert_eq!(
+        assets[1].download_url,
+        "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt?foo=1"
     );
 }

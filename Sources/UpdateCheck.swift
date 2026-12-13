@@ -215,7 +215,7 @@ private class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 private final class BoundedDataDelegate: UpdateRedirectDelegate, URLSessionDataDelegate {
     private let maxBytes: Int
-    private let completion: (Result<Data, UpdateError>) -> Void
+    private let completion: (Result<(data: Data, finalURL: URL?), UpdateError>) -> Void
     private let stateLock = NSLock()
     private var buffer = Data()
     private var tooLarge = false
@@ -225,7 +225,7 @@ private final class BoundedDataDelegate: UpdateRedirectDelegate, URLSessionDataD
     init(
         allowLoopbackHTTP: Bool,
         maxBytes: Int,
-        completion: @escaping (Result<Data, UpdateError>) -> Void
+        completion: @escaping (Result<(data: Data, finalURL: URL?), UpdateError>) -> Void
     ) {
         self.maxBytes = maxBytes
         self.completion = completion
@@ -307,7 +307,7 @@ private final class BoundedDataDelegate: UpdateRedirectDelegate, URLSessionDataD
             completion(.failure(UpdateCheck.mapHTTPStatus(http.statusCode)))
             return
         }
-        completion(.success(data))
+        completion(.success((data: data, finalURL: http.url)))
     }
 }
 
@@ -735,6 +735,7 @@ enum UpdateCheck {
     static func fetchLatest(
         from url: URL,
         allowLoopbackHTTP: Bool,
+        webFallbackLatestURL: URL = defaultReleasesPageURL,
         completion: @escaping (Result<ReleaseInfo, UpdateError>) -> Void
     ) {
         guard isAllowed(url, allowLoopbackHTTP: allowLoopbackHTTP) else {
@@ -749,12 +750,149 @@ enum UpdateCheck {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
 
-        fetchBoundedData(
+        fetchBoundedResponse(
             request: request,
             allowLoopbackHTTP: allowLoopbackHTTP,
             maxBytes: maxReleaseBytes
         ) { result in
-            completion(result.flatMap(parseRelease))
+            let parsed = result.flatMap { parseRelease($0.data) }
+            if case .failure(.rateLimited) = parsed,
+               !allowLoopbackHTTP,
+               url == defaultEndpoint {
+                fetchLatestFromWeb(
+                    latestURL: webFallbackLatestURL,
+                    allowLoopbackHTTP: allowLoopbackHTTP,
+                    completion: completion
+                )
+                return
+            }
+            completion(parsed)
+        }
+    }
+
+    static func parseWebTag(data: Data, finalURL: URL?) -> (tag: String, version: AppVersion)? {
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let tag = root["tag_name"] as? String,
+           let version = AppVersion(tag) {
+            return (tag: tag, version: version)
+        }
+        if let finalURL = finalURL {
+            let comps = finalURL.pathComponents
+            if let tagIdx = comps.firstIndex(of: "tag"),
+               tagIdx > 0,
+               comps[tagIdx - 1] == "releases",
+               tagIdx + 1 < comps.count {
+                let tag = comps[tagIdx + 1]
+                if let version = AppVersion(tag) {
+                    return (tag: tag, version: version)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func parseExpandedAssets(html: String, tag: String, baseURL: URL) -> [ReleaseAsset] {
+        let marker = "/releases/download/\(tag)/"
+        guard let regex = try? NSRegularExpression(pattern: #"href="([^"]+)""#) else {
+            return []
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        var seen = Set<String>()
+        var assets: [ReleaseAsset] = []
+
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 1,
+                  let hrefRange = Range(match.range(at: 1), in: html) else {
+                continue
+            }
+            let href = String(html[hrefRange]).replacingOccurrences(of: "&amp;", with: "&")
+            guard let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL else {
+                continue
+            }
+            let path = resolved.path
+            guard let markerRange = path.range(of: marker) else { continue }
+            let remainder = String(path[markerRange.upperBound...])
+            guard !remainder.isEmpty, !remainder.contains("/") else { continue }
+            guard seen.insert(remainder).inserted else { continue }
+            assets.append(ReleaseAsset(name: remainder, downloadURL: resolved, size: 0))
+        }
+        return assets
+    }
+
+    private static func fetchLatestFromWeb(
+        latestURL: URL,
+        allowLoopbackHTTP: Bool,
+        completion: @escaping (Result<ReleaseInfo, UpdateError>) -> Void
+    ) {
+        guard isAllowed(latestURL, allowLoopbackHTTP: allowLoopbackHTTP) else {
+            completion(.failure(.insecureURL(latestURL.absoluteString)))
+            return
+        }
+
+        var latestReq = URLRequest(url: latestURL)
+        latestReq.httpMethod = "GET"
+        latestReq.timeoutInterval = checkTimeout
+        latestReq.cachePolicy = .reloadIgnoringLocalCacheData
+        latestReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        latestReq.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
+
+        fetchBoundedResponse(
+            request: latestReq,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxBytes: maxReleaseBytes
+        ) { latestRes in
+            switch latestRes {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let payload):
+                guard let parsedTag = parseWebTag(data: payload.data, finalURL: payload.finalURL) else {
+                    completion(.failure(.decode))
+                    return
+                }
+                let baseReleasesURL = latestURL.deletingLastPathComponent()
+                let expandedURL = baseReleasesURL
+                    .appendingPathComponent("expanded_assets")
+                    .appendingPathComponent(parsedTag.tag)
+                let htmlURL = baseReleasesURL
+                    .appendingPathComponent("tag")
+                    .appendingPathComponent(parsedTag.tag)
+
+                guard isAllowed(expandedURL, allowLoopbackHTTP: allowLoopbackHTTP) else {
+                    completion(.failure(.insecureURL(expandedURL.absoluteString)))
+                    return
+                }
+
+                var assetsReq = URLRequest(url: expandedURL)
+                assetsReq.httpMethod = "GET"
+                assetsReq.timeoutInterval = checkTimeout
+                assetsReq.cachePolicy = .reloadIgnoringLocalCacheData
+                assetsReq.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
+
+                fetchBoundedResponse(
+                    request: assetsReq,
+                    allowLoopbackHTTP: allowLoopbackHTTP,
+                    maxBytes: maxReleaseBytes
+                ) { assetsRes in
+                    switch assetsRes {
+                    case .failure(let error):
+                        completion(.failure(error))
+                    case .success(let assetsPayload):
+                        let html = String(data: assetsPayload.data, encoding: .utf8) ?? ""
+                        let assets = parseExpandedAssets(
+                            html: html,
+                            tag: parsedTag.tag,
+                            baseURL: expandedURL
+                        )
+                        completion(.success(ReleaseInfo(
+                            tag: parsedTag.tag,
+                            version: parsedTag.version,
+                            notes: "",
+                            htmlURL: htmlURL,
+                            assets: assets
+                        )))
+                    }
+                }
+            }
         }
     }
 
@@ -851,6 +989,21 @@ enum UpdateCheck {
         allowLoopbackHTTP: Bool,
         maxBytes: Int,
         completion: @escaping (Result<Data, UpdateError>) -> Void
+    ) {
+        fetchBoundedResponse(
+            request: request,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxBytes: maxBytes
+        ) { result in
+            completion(result.map(\.data))
+        }
+    }
+
+    private static func fetchBoundedResponse(
+        request: URLRequest,
+        allowLoopbackHTTP: Bool,
+        maxBytes: Int,
+        completion: @escaping (Result<(data: Data, finalURL: URL?), UpdateError>) -> Void
     ) {
         guard let url = request.url else {
             completion(.failure(.insecureURL("")))

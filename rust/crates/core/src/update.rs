@@ -1,11 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::{self, Write as _},
     fs::File,
     io::Read,
     path::Path,
 };
 
+use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -18,6 +19,8 @@ pub(crate) fn redact_untrusted(text: &str) -> String {
 
 pub const DEFAULT_RELEASES_API: &str =
     "https://api.github.com/repos/westzhao13/go-for-buddy/releases/latest";
+pub const DEFAULT_WEB_LATEST_URL: &str =
+    "https://github.com/westzhao13/go-for-buddy/releases/latest";
 pub const RELEASES_API_ENV: &str = "GOFORBUDDY_UPDATE_API";
 pub const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
 
@@ -169,6 +172,69 @@ pub fn parse_release(data: &[u8]) -> Result<ReleaseInfo, UpdateError> {
         html_url: raw.html_url.unwrap_or_default(),
         assets,
     })
+}
+
+#[derive(Deserialize)]
+struct RawWebTag {
+    tag_name: String,
+}
+
+pub fn parse_web_tag(data: &[u8], final_url: Option<&str>) -> Option<(String, Version)> {
+    if let Ok(raw) = serde_json::from_slice::<RawWebTag>(data) {
+        if let Some(version) = Version::parse(&raw.tag_name) {
+            return Some((raw.tag_name, version));
+        }
+    }
+    if let Some(url_str) = final_url {
+        if let Ok(parsed) = Url::parse(url_str) {
+            if let Some(mut segments) = parsed.path_segments() {
+                while let Some(seg) = segments.next() {
+                    if seg == "releases" && segments.next() == Some("tag") {
+                        if let Some(tag) = segments.next() {
+                            if let Some(version) = Version::parse(tag) {
+                                return Some((tag.to_string(), version));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_expanded_assets(html: &str, tag: &str, base_url: &Url) -> Vec<ReleaseAsset> {
+    let marker = format!("/releases/download/{tag}/");
+    let re = Regex::new(r#"href="([^"]+)""#).expect("valid href regex");
+    let mut seen = HashSet::new();
+    let mut assets = Vec::new();
+
+    for cap in re.captures_iter(html) {
+        let Some(href_match) = cap.get(1) else {
+            continue;
+        };
+        let href = href_match.as_str().replace("&amp;", "&");
+        let Ok(resolved) = base_url.join(&href) else {
+            continue;
+        };
+        let path = resolved.path();
+        let Some((_, remainder)) = path.split_once(&marker) else {
+            continue;
+        };
+        if remainder.is_empty() || remainder.contains('/') {
+            continue;
+        }
+        if !seen.insert(remainder.to_string()) {
+            continue;
+        }
+        assets.push(ReleaseAsset {
+            name: remainder.to_string(),
+            download_url: resolved.into(),
+            size: 0,
+        });
+    }
+    assets
 }
 
 pub fn expected_asset_name(platform: &Platform, version: Version) -> String {

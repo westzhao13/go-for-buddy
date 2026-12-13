@@ -738,3 +738,55 @@ async fn download_rejects_oversized_chunked_stream_and_deletes_part() {
         "oversized chunked stream must leave no .part or final file behind"
     );
 }
+
+#[tokio::test]
+async fn fetch_falls_back_to_web_release_when_rate_limited() {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/api/latest".to_string(),
+        MockReply::json(
+            StatusCode::FORBIDDEN,
+            br#"{"message":"rate limit"}"#.to_vec(),
+        ),
+    );
+    routes.insert(
+        "/releases/latest".to_string(),
+        MockReply::redirect("/releases/tag/v0.5.0"),
+    );
+    routes.insert(
+        "/releases/tag/v0.5.0".to_string(),
+        MockReply::json(StatusCode::OK, br#"{"id":1,"tag_name":"v0.5.0"}"#.to_vec()),
+    );
+    routes.insert(
+        "/releases/expanded_assets/v0.5.0".to_string(),
+        MockReply::json(
+            StatusCode::OK,
+            br#"<a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip">zip</a>
+                <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt">sums</a>"#
+                .to_vec(),
+        ),
+    );
+    let server = spawn_routed_server(routes).await;
+
+    let api_url = Url::parse(&format!("{}/api/latest", server.base_url)).unwrap();
+    let web_url = Url::parse(&format!("{}/releases/latest", server.base_url)).unwrap();
+    let client = UpdateClient::with_endpoint(api_url, Version::parse("0.4.2").unwrap(), true)
+        .with_web_fallback(web_url);
+
+    let outcome = client
+        .check(&Platform::WindowsX64)
+        .await
+        .expect("rate-limited primary should fall back to web releases");
+    let CheckOutcome::Available(plan) = outcome else {
+        panic!("expected Available outcome, got {outcome:?}");
+    };
+    assert_eq!(plan.release.tag, "v0.5.0");
+    assert_eq!(plan.asset.name, "GoForBuddy-0.5.0-windows-x64-portable.zip");
+    assert_eq!(
+        plan.checksums.download_url,
+        format!(
+            "{}/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt",
+            server.base_url
+        )
+    );
+}

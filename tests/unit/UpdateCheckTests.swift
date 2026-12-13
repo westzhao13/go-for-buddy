@@ -24,6 +24,8 @@ enum UpdateCheckTests {
         testFetchLatestRejectsInsecureInitialURL()
         testFetchLatestRedactsNetworkError()
         testFetchLatestRejectsOversizedBody()
+        testWebFallbackParsing()
+        testFetchLatestFallsBackToWebOnRateLimit(fixtures)
         testDownloadVerifiedSuccessAndThrottledProgress()
         testDownloadChecksumMismatchDeletesPartAndMissingHashSkipsPackage()
         testDownloadRejectsOversizedChecksumsAndPackage()
@@ -834,6 +836,121 @@ enum UpdateCheckTests {
                 "非法初始安装包 URL 应直接拒绝"
             )
             Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 0, "非法初始 URL 不应发起任何请求")
+        }
+    }
+
+    private static func testWebFallbackParsing() {
+        let jsonTag = UpdateCheck.parseWebTag(
+            data: Data(#"{"id":1,"tag_name":"v0.5.0"}"#.utf8),
+            finalURL: URL(string: "https://github.com/westzhao13/go-for-buddy/releases/latest")
+        )
+        Assert.eq(jsonTag?.tag, "v0.5.0", "优先从 Web JSON 解析 tag_name")
+        Assert.eq(jsonTag?.version, AppVersion("0.5.0"), "Web JSON 版本解析")
+
+        let urlTag = UpdateCheck.parseWebTag(
+            data: Data("<html><body>Release page</body></html>".utf8),
+            finalURL: URL(string: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.6.1")
+        )
+        Assert.eq(urlTag?.tag, "v0.6.1", "JSON 缺失时从重定向 URL 解析 tag")
+        Assert.eq(urlTag?.version, AppVersion("0.6.1"), "重定向 URL 版本解析")
+
+        let html = """
+        <div class="Box">
+          <ul>
+            <li><a href="/westzhao13/go-for-buddy/archive/refs/tags/v0.5.0.zip">Source</a></li>
+            <li><a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg" rel="nofollow">dmg</a></li>
+            <li><a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg">dup</a></li>
+            <li><a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt?foo=1">sums</a></li>
+            <li><a href="/westzhao13/go-for-buddy/releases/download/v0.4.0/old.dmg">other tag</a></li>
+          </ul>
+        </div>
+        """
+        let baseURL = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/expanded_assets/v0.5.0")!
+        let assets = UpdateCheck.parseExpandedAssets(html: html, tag: "v0.5.0", baseURL: baseURL)
+        Assert.eq(assets.map(\.name), ["GoForBuddy-0.5.0-arm64.dmg", "SHA256SUMS.txt"], "仅提取目标 tag 的附件并去重")
+        Assert.eq(
+            assets.first?.downloadURL.absoluteString,
+            "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg",
+            "解析绝对下载 URL"
+        )
+        Assert.eq(
+            assets.last?.downloadURL.absoluteString,
+            "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt?foo=1",
+            "保留有效下载参数"
+        )
+    }
+
+    private static func testFetchLatestFallsBackToWebOnRateLimit(_ fixtures: [String: Any]) {
+        withStubProtocol {
+            let primary = UpdateCheck.defaultEndpoint
+            let webLatest = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/latest")!
+            let webTagPage = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0")!
+            let expanded = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/expanded_assets/v0.5.0")!
+            let expandedHTML = """
+            <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg">dmg</a>
+            <a href="/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt">sums</a>
+            """
+
+            // 1. 默认端点 403 限流 -> 自动回退 Web Releases 并返回完整 ReleaseInfo
+            UpdateStubURLProtocol.recordedRequests = []
+            UpdateStubURLProtocol.handler = { req in
+                switch req.url {
+                case primary:
+                    return .data(status: 403, body: Data(#"{"message":"API rate limit exceeded"}"#.utf8))
+                case webLatest:
+                    return .redirect(status: 302, location: webTagPage)
+                case webTagPage:
+                    return .data(status: 200, body: Data(#"{"id":1,"tag_name":"v0.5.0"}"#.utf8))
+                case expanded:
+                    return .data(status: 200, body: Data(expandedHTML.utf8))
+                default:
+                    return .data(status: 404, body: Data())
+                }
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var fallbackResult: Result<ReleaseInfo, UpdateError>!
+            UpdateCheck.fetchLatest(
+                from: primary,
+                allowLoopbackHTTP: false,
+                webFallbackLatestURL: webLatest
+            ) {
+                fallbackResult = $0
+                sem.signal()
+            }
+            sem.wait()
+
+            switch fallbackResult! {
+            case .success(let info):
+                Assert.eq(info.tag, "v0.5.0", "限流回退应获取最新 tag")
+                Assert.eq(info.assets.count, 2, "限流回退应获取全部附件")
+                let eval = UpdateCheck.evaluate(
+                    current: AppVersion("0.4.2")!,
+                    release: info,
+                    arch: "arm64"
+                )
+                Assert.isTrue({
+                    if case .success(.available) = eval { return true }
+                    return false
+                }(), "回退结果应能正常匹配升级计划")
+            case .failure(let error):
+                Assert.isTrue(false, "主 API 限流应自动回退 Web，实际失败：\(error)")
+            }
+
+            // 2. 显式非默认端点 403 不应回退，直接返回 rateLimited
+            let customURL = URL(string: "http://127.0.0.1:9911/releases/latest")!
+            UpdateStubURLProtocol.recordedRequests = []
+            UpdateStubURLProtocol.handler = { _ in
+                .data(status: 403, body: Data("rate limited".utf8))
+            }
+            let sem2 = DispatchSemaphore(value: 0)
+            var customResult: Result<ReleaseInfo, UpdateError>!
+            UpdateCheck.fetchLatest(from: customURL, allowLoopbackHTTP: true) {
+                customResult = $0
+                sem2.signal()
+            }
+            sem2.wait()
+            Assert.eq(customResult, .failure(.rateLimited), "显式覆盖端点限流不应静默回退")
+            Assert.eq(UpdateStubURLProtocol.recordedRequests.count, 1, "显式覆盖端点只请求一次")
         }
     }
 }
