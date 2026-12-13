@@ -96,12 +96,13 @@ struct GoForBuddy {
                     exit(1)
                 }
                 let semaphore = DispatchSemaphore(value: 0)
-                var fetchResult: Result<ReleaseInfo, UpdateError> = .failure(.network("检查更新超时"))
+                let resultBox = LockedBox<Result<ReleaseInfo, UpdateError>?>(nil)
                 UpdateCheck.fetchLatest { result in
-                    fetchResult = result
+                    resultBox.withLock { $0 = result }
                     semaphore.signal()
                 }
                 _ = semaphore.wait(timeout: .now() + UpdateCheck.checkTimeout + 5)
+                let fetchResult = resultBox.withLock { $0 } ?? .failure(.network("检查更新超时"))
                 let outcome = fetchResult.flatMap { release in
                     UpdateCheck.evaluate(
                         current: current,
@@ -109,19 +110,9 @@ struct GoForBuddy {
                         arch: UpdateCheck.currentArch
                     )
                 }
-                switch outcome {
-                case .success(.available(let plan)):
-                    SensitiveData.print(
-                        "当前 v\(current.description)，最新 v\(plan.release.version.description)：可升级（\(plan.asset.name)）"
-                    )
-                    exit(0)
-                case .success(.upToDate):
-                    SensitiveData.print("已是最新版本（v\(current.description)）")
-                    exit(0)
-                case .failure(let error):
-                    SensitiveData.print("检查更新失败：\(error)")
-                    exit(1)
-                }
+                let cliResult = UpdateCheck.formatCLIResult(current: current, outcome: outcome)
+                SensitiveData.print(cliResult.message)
+                exit(cliResult.exitCode)
             default:
                 SensitiveData.print("未知参数：\(command)")
                 exit(2)

@@ -885,6 +885,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func runModelWorkflow(write: Bool, automatic: Bool = false) {
         guard !busy else { return }
+        if updateInFlight {
+            if !automatic {
+                showHUDMessage("正在执行更新，请稍后再试", ok: false)
+            }
+            return
+        }
         setBusy(true)
         if automatic {
             statusLine.title = "自动写入模型配置…"
@@ -927,6 +933,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func removeWorkBuddyEntries() {
         guard !busy else { return }
+        if updateInFlight {
+            showHUDMessage("正在执行更新，请稍后再试", ok: false)
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -1122,8 +1132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.addButton(withTitle: "打开下载页面")
             alert.addButton(withTitle: "好")
             if alert.runModal() == .alertFirstButtonReturn {
-                let fallback = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/latest")!
-                NSWorkspace.shared.open(plan.release.htmlURL ?? fallback)
+                NSWorkspace.shared.open(UpdateCheck.safeReleasePageURL(from: plan.release.htmlURL))
             }
             Log.write("自动升级被位置检查拦截：\(reason)")
             return
@@ -1209,8 +1218,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     currentApp: currentBundleURL,
                                     expectedVersion: plan.release.version
                                 )
-                                let stopMsg = self.stopServer()
-                                Log.write("升级前停止代理：\(stopMsg)")
+                                let isBusy = DispatchQueue.main.sync { self.busy }
+                                if isBusy {
+                                    throw UpdateError.install("正在执行模型操作，请稍后再试")
+                                }
                                 let script = Updater.helperScript(
                                     pid: getpid(),
                                     staged: stagedApp,
@@ -1219,6 +1230,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     logPath: Updater.updaterLog
                                 )
                                 try Updater.launchHelper(script: script, in: tmpDir)
+                                let stopMsg = self.stopServer()
+                                Log.write("升级前停止代理：\(stopMsg)")
                                 DispatchQueue.main.async {
                                     Log.write("开始升级到 v\(version)，应用将退出并自动重启")
                                     NSApp.terminate(nil)

@@ -13,13 +13,10 @@ use reqwest::{
 };
 use url::Url;
 
-use crate::{
-    redact::Redactor,
-    update::{
-        ensure_allowed_url, evaluate, parse_checksums, parse_release, sha256_file_hex,
-        CheckOutcome, Platform, ReleaseInfo, UpdateError, UpdatePlan, Version,
-        DEFAULT_RELEASES_API, RELEASES_API_ENV,
-    },
+use crate::update::{
+    ensure_allowed_url, evaluate, parse_checksums, parse_release, redact_untrusted,
+    sha256_file_hex, CheckOutcome, Platform, ReleaseInfo, UpdateError, UpdatePlan, Version,
+    DEFAULT_RELEASES_API, RELEASES_API_ENV,
 };
 
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,7 +28,7 @@ const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Clone)]
 pub struct UpdateClient {
-    endpoint: Url,
+    endpoint: Result<Url, String>,
     current: Version,
     allow_loopback_http: bool,
     http: reqwest::Client,
@@ -55,7 +52,7 @@ impl UpdateClient {
                 .any(|prev| prev.scheme() == "https")
                 && attempt.url().scheme() != "https";
             if downgraded_from_https {
-                let target = attempt.url().to_string();
+                let target = redact_untrusted(attempt.url().as_str());
                 return attempt.error(UpdateError::InsecureUrl(target));
             }
             if let Err(err) = ensure_allowed_url(attempt.url().as_str(), allow_loopback_http) {
@@ -77,7 +74,7 @@ impl UpdateClient {
         let http = builder.build().expect("update HTTP client must build");
 
         Self {
-            endpoint,
+            endpoint: Ok(endpoint),
             current,
             allow_loopback_http,
             http,
@@ -90,19 +87,29 @@ impl UpdateClient {
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         {
-            if let Ok(url) = Url::parse(raw) {
-                return Self::with_endpoint(url, current, true);
-            }
+            return match Url::parse(raw) {
+                Ok(url) => Self::with_endpoint(url, current, true),
+                Err(_) => Self {
+                    endpoint: Err(redact_untrusted(raw)),
+                    current,
+                    allow_loopback_http: true,
+                    http: reqwest::Client::new(),
+                },
+            };
         }
         Self::new(current)
     }
 
     pub async fn fetch_latest(&self) -> Result<ReleaseInfo, UpdateError> {
-        ensure_allowed_url(self.endpoint.as_str(), self.allow_loopback_http)?;
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .map_err(|raw| UpdateError::InsecureUrl(raw.clone()))?;
+        ensure_allowed_url(endpoint.as_str(), self.allow_loopback_http)?;
 
         let response = self
             .http
-            .get(self.endpoint.clone())
+            .get(endpoint.clone())
             .timeout(CHECK_TIMEOUT)
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, format!("GoForBuddy/{}", self.current))
@@ -125,8 +132,22 @@ impl UpdateClient {
         &self,
         plan: &UpdatePlan,
         dir: &Path,
+        on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, UpdateError> {
+        self.download_verified_with_limit(plan, dir, MAX_PACKAGE_BYTES, on_progress)
+            .await
+    }
+
+    pub async fn download_verified_with_limit(
+        &self,
+        plan: &UpdatePlan,
+        dir: &Path,
+        max_package_bytes: u64,
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, UpdateError> {
+        if let Err(raw) = &self.endpoint {
+            return Err(UpdateError::InsecureUrl(raw.clone()));
+        }
         ensure_allowed_url(&plan.checksums.download_url, self.allow_loopback_http)?;
         ensure_allowed_url(&plan.asset.download_url, self.allow_loopback_http)?;
 
@@ -160,18 +181,19 @@ impl UpdateClient {
         check_status(response.status())?;
 
         let total = response.content_length();
-        if total.is_some_and(|length| length > MAX_PACKAGE_BYTES) {
+        if total.is_some_and(|length| length > max_package_bytes) {
             return Err(UpdateError::TooLarge);
         }
 
-        fs::create_dir_all(dir).map_err(|error| UpdateError::Io(error.to_string()))?;
+        fs::create_dir_all(dir)
+            .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
         let part_path = dir.join(format!("{}.part", plan.asset.name));
         let final_path = dir.join(&plan.asset.name);
 
         let mut cleanup = PartCleanup::new(part_path.clone());
         let downloaded = {
-            let mut file =
-                File::create(&part_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+            let mut file = File::create(&part_path)
+                .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
             let mut downloaded: u64 = 0;
             while let Some(chunk) = response
                 .chunk()
@@ -181,16 +203,16 @@ impl UpdateClient {
                 let Some(next_total) = downloaded.checked_add(chunk.len() as u64) else {
                     return Err(UpdateError::TooLarge);
                 };
-                if next_total > MAX_PACKAGE_BYTES {
+                if next_total > max_package_bytes {
                     return Err(UpdateError::TooLarge);
                 }
                 file.write_all(&chunk)
-                    .map_err(|error| UpdateError::Io(error.to_string()))?;
+                    .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
                 downloaded = next_total;
                 on_progress(downloaded, total);
             }
             file.flush()
-                .map_err(|error| UpdateError::Io(error.to_string()))?;
+                .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
             downloaded
         };
 
@@ -210,7 +232,8 @@ impl UpdateClient {
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
         }
-        fs::rename(&part_path, &final_path).map_err(|error| UpdateError::Io(error.to_string()))?;
+        fs::rename(&part_path, &final_path)
+            .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
         cleanup.disarm();
         Ok(final_path)
     }
@@ -284,7 +307,7 @@ fn map_reqwest_error(error: &reqwest::Error) -> UpdateError {
         }
         source = err.source();
     }
-    let redacted = Redactor::new(Vec::<String>::new()).redact(&error.to_string());
+    let redacted = redact_untrusted(&error.to_string());
     UpdateError::Network(redacted)
 }
 
@@ -371,5 +394,63 @@ mod tests {
                 .await,
             Err(UpdateError::InsecureUrl(url)) if url == "http://127.0.0.1:9999/SHA256SUMS.txt"
         ));
+    }
+
+    #[tokio::test]
+    async fn from_env_malformed_url_fails_closed_and_redacts_secret() {
+        use crate::update::{ReleaseAsset, CHECKSUMS_ASSET};
+
+        let current = Version::parse("0.4.2").unwrap();
+        let mut env_map = BTreeMap::new();
+        env_map.insert(RELEASES_API_ENV.to_string(), "not a url".to_string());
+        let client = UpdateClient::from_env(&env_map, current);
+
+        assert!(matches!(
+            client.fetch_latest().await,
+            Err(UpdateError::InsecureUrl(_))
+        ));
+        assert!(matches!(
+            client.check(&Platform::WindowsX64).await,
+            Err(UpdateError::InsecureUrl(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let valid_plan = UpdatePlan {
+            release: ReleaseInfo {
+                tag: "v0.5.0".to_string(),
+                version: Version::parse("0.5.0").unwrap(),
+                notes: String::new(),
+                html_url: String::new(),
+                assets: Vec::new(),
+            },
+            asset: ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                size: 10,
+            },
+            checksums: ReleaseAsset {
+                name: CHECKSUMS_ASSET.to_string(),
+                download_url: "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt".to_string(),
+                size: 10,
+            },
+        };
+        assert!(matches!(
+            client
+                .download_verified(&valid_plan, dir.path(), |_, _| {})
+                .await,
+            Err(UpdateError::InsecureUrl(_))
+        ));
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert(
+            RELEASES_API_ENV.to_string(),
+            "not a url token=supersecret123456".to_string(),
+        );
+        let secret_client = UpdateClient::from_env(&secret_env, current);
+        let Err(UpdateError::InsecureUrl(msg)) = secret_client.fetch_latest().await else {
+            panic!("expected InsecureUrl for malformed URL with secret");
+        };
+        assert!(!msg.contains("supersecret123456"));
+        assert!(msg.contains("token=<redacted>"));
     }
 }

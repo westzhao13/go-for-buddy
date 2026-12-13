@@ -191,6 +191,7 @@ struct WorkerState {
     probe_in_flight: bool,
     update_plan: Option<UpdatePlan>,
     update_in_flight: bool,
+    update_prompt_open: bool,
 }
 
 impl WorkerState {
@@ -380,6 +381,30 @@ impl WorkerState {
     }
 
     fn spawn_probe(&mut self, mode: ProbeMode) {
+        if self.update_in_flight {
+            match mode {
+                ProbeMode::ProbeOnly | ProbeMode::WriteManual => {
+                    self.emit(WorkerEvent::Notice {
+                        title: "模型任务".to_string(),
+                        message: "正在执行更新，请稍后再试".to_string(),
+                        is_error: false,
+                    });
+                }
+                ProbeMode::WriteAuto {
+                    update_dialog: true,
+                } => {
+                    self.emit(WorkerEvent::DialogStatus {
+                        ok: true,
+                        message: "✓ 已保存并重启代理".to_string(),
+                        busy: false,
+                    });
+                }
+                ProbeMode::WriteAuto {
+                    update_dialog: false,
+                } => {}
+            }
+            return;
+        }
         if self.probe_in_flight {
             if matches!(mode, ProbeMode::ProbeOnly | ProbeMode::WriteManual) {
                 self.emit(WorkerEvent::Notice {
@@ -519,6 +544,9 @@ impl WorkerState {
     }
 
     async fn restore_workbuddy(&mut self) -> Result<String, String> {
+        if self.update_in_flight {
+            return Err("正在执行更新，请稍后再试".to_string());
+        }
         let (providers, _) = self.providers_and_active()?;
         let wb = self.workbuddy_config(providers);
         let removed = wb.restore().map_err(|error| error.to_string())?;
@@ -701,12 +729,25 @@ impl WorkerState {
         }
     }
 
+    fn dismiss_update_prompt(&mut self) {
+        self.update_prompt_open = false;
+    }
+
     fn spawn_update_check(&mut self, manual: bool) {
-        if self.update_in_flight {
+        if self.update_in_flight || self.update_prompt_open {
             return;
         }
         if manual && matches!(self.snapshot.update, UpdateStatus::Available { .. }) {
             if let Some(plan) = self.update_plan.as_ref() {
+                if self.probe_in_flight {
+                    self.emit(WorkerEvent::Notice {
+                        title: "立即升级".to_string(),
+                        message: "正在执行模型操作，请稍后再试".to_string(),
+                        is_error: false,
+                    });
+                    return;
+                }
+                self.update_prompt_open = true;
                 self.emit(WorkerEvent::UpdatePrompt {
                     version: plan.release.version.to_string(),
                     notes: plan.release.notes.clone(),
@@ -740,7 +781,16 @@ impl WorkerState {
                 self.log.write(&format!("发现新版本：v{version}"));
                 self.emit_snapshot();
                 if manual {
-                    self.emit(WorkerEvent::UpdatePrompt { version, notes });
+                    if self.probe_in_flight {
+                        self.emit(WorkerEvent::Notice {
+                            title: "立即升级".to_string(),
+                            message: "正在执行模型操作，请稍后再试".to_string(),
+                            is_error: false,
+                        });
+                    } else {
+                        self.update_prompt_open = true;
+                        self.emit(WorkerEvent::UpdatePrompt { version, notes });
+                    }
                 }
             }
             Ok(CheckOutcome::UpToDate { .. }) => {
@@ -771,13 +821,11 @@ impl WorkerState {
         }
     }
 
-    fn spawn_update_install(&mut self) {
-        if self.update_in_flight {
+    async fn spawn_update_install(&mut self) {
+        self.update_prompt_open = false;
+        if self.update_in_flight || self.update_plan.is_none() {
             return;
         }
-        let Some(plan) = self.update_plan.clone() else {
-            return;
-        };
         if self.probe_in_flight {
             self.emit(WorkerEvent::Notice {
                 title: "立即升级".to_string(),
@@ -798,6 +846,26 @@ impl WorkerState {
                 return;
             }
         };
+        self.spawn_update_install_for_exe(current_exe).await;
+    }
+
+    async fn spawn_update_install_for_exe(&mut self, current_exe: std::path::PathBuf) {
+        self.update_prompt_open = false;
+        if self.update_in_flight {
+            return;
+        }
+        let Some(plan) = self.update_plan.clone() else {
+            return;
+        };
+        if self.probe_in_flight {
+            self.emit(WorkerEvent::Notice {
+                title: "立即升级".to_string(),
+                message: "正在执行模型操作，请稍后再试".to_string(),
+                is_error: false,
+            });
+            return;
+        }
+
         let Some(exe_dir) = current_exe.parent().map(Path::to_path_buf) else {
             self.emit(WorkerEvent::Notice {
                 title: "升级失败".to_string(),
@@ -806,6 +874,30 @@ impl WorkerState {
             });
             return;
         };
+
+        let writable_dir = exe_dir.clone();
+        match tokio::task::spawn_blocking(move || updater::check_writable(&writable_dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                self.log.write(&format!("升级失败：{msg}"));
+                self.emit(WorkerEvent::Notice {
+                    title: "升级失败".to_string(),
+                    message: msg,
+                    is_error: true,
+                });
+                return;
+            }
+            Err(join_err) => {
+                let msg = format!("目录检查失败：{join_err}");
+                self.log.write(&format!("升级失败：{msg}"));
+                self.emit(WorkerEvent::Notice {
+                    title: "升级失败".to_string(),
+                    message: msg,
+                    is_error: true,
+                });
+                return;
+            }
+        }
 
         self.update_in_flight = true;
         self.snapshot.update = UpdateStatus::Downloading { percent: None };
@@ -816,22 +908,6 @@ impl WorkerState {
         let client = self.update_client.clone();
         let internal_tx = self.internal_tx.clone();
         self.bg_tasks.spawn(async move {
-            let writable_dir = exe_dir.clone();
-            match tokio::task::spawn_blocking(move || updater::check_writable(&writable_dir)).await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(msg)) => {
-                    let _ = internal_tx.send(InternalEvent::UpdateInstallFinished(Err(msg)));
-                    return;
-                }
-                Err(join_err) => {
-                    let _ = internal_tx.send(InternalEvent::UpdateInstallFinished(Err(format!(
-                        "目录检查失败：{join_err}"
-                    ))));
-                    return;
-                }
-            }
-
             let temp_dir = std::env::temp_dir().join(format!(
                 "GoForBuddy-update-{}-{}",
                 plan.release.version,
@@ -980,6 +1056,7 @@ async fn run_worker(
         probe_in_flight: false,
         update_plan: None,
         update_in_flight: false,
+        update_prompt_open: false,
     };
 
     state.log.write(&format!("Go for Buddy 启动 {APP_VERSION}"));
@@ -1098,7 +1175,10 @@ async fn run_worker(
                         state.spawn_update_check(manual);
                     }
                     UiCmd::InstallUpdate => {
-                        state.spawn_update_install();
+                        state.spawn_update_install().await;
+                    }
+                    UiCmd::UpdatePromptDismissed => {
+                        state.dismiss_update_prompt();
                     }
                     UiCmd::Shutdown => {
                         state.shutdown().await;
@@ -1288,6 +1368,7 @@ mod tests {
             probe_in_flight: false,
             update_plan: None,
             update_in_flight: false,
+            update_prompt_open: false,
         };
 
         let sample_plan = goforbuddy_core::update::UpdatePlan {
@@ -1344,7 +1425,7 @@ mod tests {
 
         // 2b. InstallUpdate is blocked while probe_in_flight is true, keeping Available.
         state.probe_in_flight = true;
-        state.spawn_update_install();
+        state.spawn_update_install().await;
         assert!(!state.update_in_flight);
         assert!(state.bg_tasks.is_empty());
         assert_eq!(
@@ -1453,5 +1534,295 @@ mod tests {
         assert_eq!(compute_percent(250, Some(200)), Some(100));
         assert_eq!(compute_percent(10, Some(0)), None);
         assert_eq!(compute_percent(10, None), None);
+    }
+
+    fn make_test_plan() -> UpdatePlan {
+        UpdatePlan {
+            release: goforbuddy_core::update::ReleaseInfo {
+                tag: "v0.5.0".to_string(),
+                version: Version::parse("0.5.0").unwrap(),
+                notes: "bug fixes".to_string(),
+                html_url: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0"
+                    .to_string(),
+                assets: vec![],
+            },
+            asset: goforbuddy_core::update::ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "https://github.com/a.zip".to_string(),
+                size: 100,
+            },
+            checksums: goforbuddy_core::update::ReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                download_url: "https://github.com/SHA256SUMS.txt".to_string(),
+                size: 64,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn update_prompt_open_suppresses_check_update_until_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ResolvedPaths {
+            config_dir: dir.path().join("config"),
+            log_dir: dir.path().join("logs"),
+            workbuddy_models_path: dir.path().join("workbuddy/models.json"),
+        };
+        let mut log_sink =
+            crate::log_sink::LogSink::spawn(paths.log_dir.join("test.log"), Vec::new());
+        let log = log_sink.handle();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let (internal_tx, _internal_rx) = tokio_mpsc::unbounded_channel();
+        let wake_ui: WakeUi = Arc::new(|| {});
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "GOFORBUDDY_UPDATE_API".to_string(),
+            "http://example.com/blocked".to_string(),
+        );
+        let deps = WorkerDeps::from_env(&env_map);
+
+        let mut state = WorkerState {
+            config_store: ConfigStore::new(paths.config_dir.clone(), 8787),
+            paths,
+            port: 8787,
+            log,
+            event_tx,
+            wake_ui,
+            internal_tx,
+            loopback: loopback_client(),
+            usage_client: deps.usage_client,
+            update_client: deps.update_client,
+            settings: Settings::default(),
+            snapshot: AppSnapshot::initial(8787, true, false),
+            proxy_task: None,
+            bg_tasks: JoinSet::new(),
+            last_usage_attempt: None,
+            usage_in_flight: false,
+            probe_in_flight: false,
+            update_plan: None,
+            update_in_flight: false,
+            update_prompt_open: false,
+        };
+
+        let plan = make_test_plan();
+        state.update_in_flight = true;
+        state.handle_update_checked(false, Ok(CheckOutcome::Available(Box::new(plan))));
+        let _ = event_rx.try_iter().count();
+
+        // Manual click opens UpdatePrompt and marks update_prompt_open = true.
+        state.spawn_update_check(true);
+        assert!(state.update_prompt_open);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::UpdatePrompt { .. })));
+
+        // While UpdatePrompt is open, automatic (12h timer) and manual CheckUpdate are ignored.
+        state.spawn_update_check(false);
+        state.spawn_update_check(true);
+        assert!(!state.update_in_flight);
+        assert!(state.bg_tasks.is_empty());
+        assert!(state.update_plan.is_some());
+        assert_eq!(
+            state.snapshot.update,
+            UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+
+        // Dismissing the prompt clears the guard and allows CheckUpdate to resume.
+        state.dismiss_update_prompt();
+        assert!(!state.update_prompt_open);
+        state.spawn_update_check(false);
+        assert!(state.update_in_flight);
+        assert!(!state.bg_tasks.is_empty());
+
+        state.bg_tasks.abort_all();
+        log_sink.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mutual_exclusion_between_update_and_model_workflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ResolvedPaths {
+            config_dir: dir.path().join("config"),
+            log_dir: dir.path().join("logs"),
+            workbuddy_models_path: dir.path().join("workbuddy/models.json"),
+        };
+        let mut log_sink =
+            crate::log_sink::LogSink::spawn(paths.log_dir.join("test.log"), Vec::new());
+        let log = log_sink.handle();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let (internal_tx, _internal_rx) = tokio_mpsc::unbounded_channel();
+        let wake_ui: WakeUi = Arc::new(|| {});
+        let deps = WorkerDeps::from_env(&BTreeMap::new());
+
+        let mut state = WorkerState {
+            config_store: ConfigStore::new(paths.config_dir.clone(), 8787),
+            paths,
+            port: 8787,
+            log,
+            event_tx,
+            wake_ui,
+            internal_tx,
+            loopback: loopback_client(),
+            usage_client: deps.usage_client,
+            update_client: deps.update_client,
+            settings: Settings::default(),
+            snapshot: AppSnapshot::initial(8787, true, false),
+            proxy_task: None,
+            bg_tasks: JoinSet::new(),
+            last_usage_attempt: None,
+            usage_in_flight: false,
+            probe_in_flight: false,
+            update_plan: None,
+            update_in_flight: false,
+            update_prompt_open: false,
+        };
+
+        let plan = make_test_plan();
+        state.update_plan = Some(plan.clone());
+        state.snapshot.update = UpdateStatus::Available {
+            version: "0.5.0".to_string(),
+        };
+
+        // 1. probe_in_flight blocks UpdatePrompt on manual click when already Available.
+        state.probe_in_flight = true;
+        state.spawn_update_check(true);
+        assert!(!state.update_prompt_open);
+        assert_eq!(
+            state.snapshot.update,
+            UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::UpdatePrompt { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: false, .. }
+                if message == "正在执行模型操作，请稍后再试"
+        )));
+
+        // 2. probe_in_flight blocks UpdatePrompt when a manual check discovers Available.
+        state.update_in_flight = true;
+        state.handle_update_checked(true, Ok(CheckOutcome::Available(Box::new(plan))));
+        assert!(!state.update_prompt_open);
+        assert_eq!(
+            state.snapshot.update,
+            UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::UpdatePrompt { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: false, .. }
+                if message == "正在执行模型操作，请稍后再试"
+        )));
+        state.probe_in_flight = false;
+
+        // 3. update_in_flight blocks manual ProbeOnly & WriteManual with Notice, WriteAuto silently,
+        //    and blocks restore_workbuddy.
+        state.update_in_flight = true;
+        for mode in [ProbeMode::ProbeOnly, ProbeMode::WriteManual] {
+            state.spawn_probe(mode);
+            assert!(!state.probe_in_flight);
+            assert!(state.bg_tasks.is_empty());
+            let events: Vec<_> = event_rx.try_iter().collect();
+            assert!(events.iter().any(|e| matches!(
+                e,
+                WorkerEvent::Notice { message, is_error: false, .. }
+                    if message == "正在执行更新，请稍后再试"
+            )));
+        }
+
+        state.spawn_probe(ProbeMode::WriteAuto {
+            update_dialog: false,
+        });
+        assert!(!state.probe_in_flight);
+        assert!(state.bg_tasks.is_empty());
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.is_empty());
+
+        let restore_err = state
+            .restore_workbuddy()
+            .await
+            .expect_err("restore must fail when update_in_flight");
+        assert_eq!(restore_err, "正在执行更新，请稍后再试");
+
+        log_sink.shutdown();
+    }
+
+    #[tokio::test]
+    async fn install_update_unwritable_dir_does_not_flicker_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ResolvedPaths {
+            config_dir: dir.path().join("config"),
+            log_dir: dir.path().join("logs"),
+            workbuddy_models_path: dir.path().join("workbuddy/models.json"),
+        };
+        let mut log_sink =
+            crate::log_sink::LogSink::spawn(paths.log_dir.join("test.log"), Vec::new());
+        let log = log_sink.handle();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let (internal_tx, _internal_rx) = tokio_mpsc::unbounded_channel();
+        let wake_ui: WakeUi = Arc::new(|| {});
+        let deps = WorkerDeps::from_env(&BTreeMap::new());
+
+        let mut state = WorkerState {
+            config_store: ConfigStore::new(paths.config_dir.clone(), 8787),
+            paths,
+            port: 8787,
+            log,
+            event_tx,
+            wake_ui,
+            internal_tx,
+            loopback: loopback_client(),
+            usage_client: deps.usage_client,
+            update_client: deps.update_client,
+            settings: Settings::default(),
+            snapshot: AppSnapshot::initial(8787, true, false),
+            proxy_task: None,
+            bg_tasks: JoinSet::new(),
+            last_usage_attempt: None,
+            usage_in_flight: false,
+            probe_in_flight: false,
+            update_plan: Some(make_test_plan()),
+            update_in_flight: false,
+            update_prompt_open: true,
+        };
+        state.snapshot.update = UpdateStatus::Available {
+            version: "0.5.0".to_string(),
+        };
+
+        let missing_dir_exe = dir.path().join("nonexistent-subdir").join("GoForBuddy.exe");
+        state.spawn_update_install_for_exe(missing_dir_exe).await;
+
+        assert!(!state.update_prompt_open);
+        assert!(!state.update_in_flight);
+        assert!(state.bg_tasks.is_empty());
+        assert_eq!(
+            state.snapshot.update,
+            UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Snapshot(snap) if matches!(snap.update, UpdateStatus::Downloading { .. })
+        )));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Notice { is_error: true, .. })));
+
+        log_sink.shutdown();
     }
 }

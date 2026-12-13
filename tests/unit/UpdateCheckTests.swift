@@ -15,12 +15,15 @@ enum UpdateCheckTests {
         testChecksums(fixtures)
         testSha256OfABC()
         testAllowedURLs(fixtures)
+        testSafeReleasePageURL()
         testMenuTitles()
         testPromptTruncation()
+        testFormatCLIResult()
         testFetchLatestHeadersAndStatusMapping(fixtures)
         testFetchLatestRejectsInsecureRedirects(fixtures)
         testFetchLatestRejectsInsecureInitialURL()
         testFetchLatestRedactsNetworkError()
+        testFetchLatestRejectsOversizedBody()
         testDownloadVerifiedSuccessAndThrottledProgress()
         testDownloadChecksumMismatchDeletesPartAndMissingHashSkipsPackage()
         testDownloadRejectsOversizedChecksumsAndPackage()
@@ -245,6 +248,35 @@ enum UpdateCheckTests {
         }
     }
 
+    private static func testSafeReleasePageURL() {
+        let fallback = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/latest")!
+        let validRelease = URL(string: "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0")!
+
+        Assert.eq(
+            UpdateCheck.safeReleasePageURL(from: validRelease),
+            validRelease,
+            "合法 GitHub HTTPS 发布页应原样返回"
+        )
+        Assert.eq(
+            UpdateCheck.safeReleasePageURL(from: nil),
+            fallback,
+            "nil htmlURL 应回退到官方 Releases 页面"
+        )
+        for bad in [
+            "file:///Applications/Calculator.app",
+            "http://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0",
+            "http://127.0.0.1:8080/releases",
+            "https://evil.example.com/releases/tag/v0.5.0",
+        ] {
+            let url = URL(string: bad)!
+            Assert.eq(
+                UpdateCheck.safeReleasePageURL(from: url),
+                fallback,
+                "非法或非官方 htmlURL 应回退：\(bad)"
+            )
+        }
+    }
+
     private static func testMenuTitles() {
         let cases: [(UpdateMenuState, String, Bool)] = [
             (.idle, "检查更新…", true),
@@ -283,6 +315,40 @@ enum UpdateCheckTests {
         // 3. 空发布说明仅展示首段
         let emptyPrompt = UpdateCheck.promptText(version: "0.5.0", notes: "   \n  ")
         Assert.eq(emptyPrompt.body, intro, "空 notes 时正文仅包含首段")
+    }
+
+    private static func testFormatCLIResult() {
+        let current = AppVersion("0.4.2")!
+        let plan = makeTestPlan()
+
+        let available = UpdateCheck.formatCLIResult(current: current, outcome: .success(.available(plan)))
+        Assert.eq(available.exitCode, Int32(0), "有可用更新时退出码应为 0")
+        Assert.eq(
+            available.message,
+            "当前 v0.4.2，最新 v0.5.0：可升级（GoForBuddy-0.5.0-arm64.dmg）",
+            "有可用更新时输出格式"
+        )
+
+        let upToDate = UpdateCheck.formatCLIResult(
+            current: current,
+            outcome: .success(.upToDate(latest: current))
+        )
+        Assert.eq(upToDate.exitCode, Int32(0), "已是最新版本时退出码应为 0")
+        Assert.eq(upToDate.message, "已是最新版本（v0.4.2）", "已是最新版本时输出格式")
+
+        let failed = UpdateCheck.formatCLIResult(
+            current: current,
+            outcome: .failure(.rateLimited)
+        )
+        Assert.eq(failed.exitCode, Int32(1), "检查更新失败时退出码应为 1")
+        Assert.eq(failed.message, "检查更新失败：GitHub 接口限流，请稍后再试", "失败输出格式")
+
+        let insecure = UpdateCheck.formatCLIResult(
+            current: current,
+            outcome: .failure(.insecureURL("http://example.com/latest?token=supersecret123456"))
+        )
+        Assert.eq(insecure.exitCode, Int32(1), "不安全地址退出码应为 1")
+        Assert.isFalse(insecure.message.contains("supersecret123456"), "CLI 失败输出应对 URL 脱敏")
     }
 
     private static func syncFetch(
@@ -449,6 +515,30 @@ enum UpdateCheckTests {
             case .success:
                 Assert.isTrue(false, "模拟网络错误不应成功")
             }
+        }
+    }
+
+    private static func testFetchLatestRejectsOversizedBody() {
+        withStubProtocol {
+            // 1. 已知 Content-Length 超出 maxReleaseBytes
+            UpdateStubURLProtocol.handler = { _ in
+                .streamed(
+                    status: 200,
+                    headers: ["Content-Length": "\(UpdateCheck.maxReleaseBytes + 1)"],
+                    chunks: [Data("{\"tag_name\":\"v0.5.0\"}".utf8)]
+                )
+            }
+            let knownLarge = syncFetch(from: UpdateCheck.defaultEndpoint, allowLoopbackHTTP: false)
+            Assert.eq(knownLarge, .failure(.tooLarge), "fetchLatest 已知 Content-Length 超限应返回 tooLarge")
+
+            // 2. chunked 无 Content-Length，实际接收字节超过 maxReleaseBytes
+            let chunk = Data(repeating: 0x20, count: 128 * 1024)
+            let chunks = [chunk, chunk, chunk, chunk, Data([0x20])]
+            UpdateStubURLProtocol.handler = { _ in
+                .streamed(status: 200, headers: [:], chunks: chunks)
+            }
+            let streamedLarge = syncFetch(from: UpdateCheck.defaultEndpoint, allowLoopbackHTTP: false)
+            Assert.eq(streamedLarge, .failure(.tooLarge), "fetchLatest 流式字节超限应返回 tooLarge")
         }
     }
 

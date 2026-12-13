@@ -682,3 +682,59 @@ async fn download_missing_checksum_entry_skips_package_request() {
     assert_eq!(paths, vec![format!("/assets/{CHECKSUMS_ASSET}")]);
     assert!(dir_entry_names(dir.path()).is_empty());
 }
+
+#[tokio::test]
+async fn download_rejects_oversized_chunked_stream_and_deletes_part() {
+    use axum::routing::get;
+    use futures_util::stream;
+    use std::convert::Infallible;
+
+    let checksums_body = format!("{SAMPLE_PACKAGE_SHA256}  {SAMPLE_ASSET_NAME}\n");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", address.port());
+
+    let checksums_route = format!("/assets/{CHECKSUMS_ASSET}");
+    let asset_route = format!("/assets/{SAMPLE_ASSET_NAME}");
+    let app = Router::new()
+        .route(
+            &checksums_route,
+            get(move || {
+                let body = checksums_body.clone();
+                async move { (StatusCode::OK, body) }
+            }),
+        )
+        .route(
+            &asset_route,
+            get(|| async {
+                let chunks: Vec<Result<Vec<u8>, Infallible>> = vec![
+                    Ok(vec![0x01; 400]),
+                    Ok(vec![0x02; 400]),
+                    Ok(vec![0x03; 400]),
+                ];
+                // Streaming body omits Content-Length, forcing chunked transfer encoding.
+                (StatusCode::OK, Body::from_stream(stream::iter(chunks)))
+            }),
+        );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let plan = sample_plan(
+        format!("{base_url}/assets/{CHECKSUMS_ASSET}"),
+        format!("{base_url}/assets/{SAMPLE_ASSET_NAME}"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let err = loopback_client(&base_url)
+        .download_verified_with_limit(&plan, dir.path(), 1024, |_, _| {})
+        .await
+        .expect_err("oversized chunked stream must fail");
+
+    task.abort();
+
+    assert_eq!(err, UpdateError::TooLarge);
+    assert!(
+        dir_entry_names(dir.path()).is_empty(),
+        "oversized chunked stream must leave no .part or final file behind"
+    );
+}
