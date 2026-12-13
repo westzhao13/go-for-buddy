@@ -24,6 +24,7 @@ Go for Buddy is a macOS menu bar app. It starts a lightweight OpenAI-compatible 
 - Safe writes: Back up before writing, replace atomically, verify by reading back, and preserve other providers.
 - Local credentials: The real API key stays in a local credentials file and is never written to WorkBuddy config.
 - Reversible configuration: Supports manual writes, automatic writes after startup, and removal of models managed by Go for Buddy.
+- In-app updates: Automatically or manually check GitHub Releases, verify SHA-256 checksums and platform signatures, and replace the app in place while preserving API keys, config, and cache.
 
 ## Screenshots
 
@@ -109,6 +110,7 @@ WorkBuddy uses `http://127.0.0.1:8787/v1/chat/completions`, and the client key u
 | Provider | Switches the active provider |
 | Open Model Config... | Opens `~/.workbuddy/models.json` |
 | Open Logs Folder | Opens `~/Library/Logs/GoForBuddy/` |
+| Check for Updates… | Checks GitHub Releases for the latest stable release; changes to "Upgrade to vX.Y.Z…" (`立即升级到 vX.Y.Z…`) when available, then downloads, verifies, and restarts in place after confirmation |
 
 ## Privacy and Credentials
 
@@ -129,6 +131,7 @@ WorkBuddy uses `http://127.0.0.1:8787/v1/chat/completions`, and the client key u
 | Probe cache | `~/Library/Application Support/GoForBuddy/probe-cache.json` |
 | App log | `~/Library/Logs/GoForBuddy/goforbuddy.log` |
 | Proxy log | `~/Library/Logs/GoForBuddy/bridge.log` |
+| Updater log | `~/Library/Logs/GoForBuddy/updater.log` |
 | WorkBuddy configuration | `~/.workbuddy/models.json` |
 
 ## Development
@@ -179,6 +182,7 @@ $B --providers
 $B --models
 $B --probe
 $B --write-workbuddy
+$B --check-update
 $B --serve
 ```
 
