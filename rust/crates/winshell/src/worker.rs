@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     io::ErrorKind,
     net::SocketAddr,
+    path::Path,
     sync::{mpsc as std_mpsc, Arc},
     thread::{self, JoinHandle as ThreadJoinHandle},
     time::{Duration, Instant},
@@ -46,7 +47,7 @@ use crate::{
         read_credential, write_credential,
     },
     log_sink::LogHandle,
-    platform,
+    platform, updater,
 };
 
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -76,6 +77,11 @@ enum InternalEvent {
         manual: bool,
         result: Result<CheckOutcome, UpdateError>,
     },
+    UpdateDownloadProgress {
+        percent: Option<u8>,
+    },
+    UpdateInstalling,
+    UpdateInstallFinished(Result<(), String>),
 }
 
 /// External clients and environment-derived dependencies injected into the
@@ -701,13 +707,9 @@ impl WorkerState {
         }
         if manual && matches!(self.snapshot.update, UpdateStatus::Available { .. }) {
             if let Some(plan) = self.update_plan.as_ref() {
-                self.emit(WorkerEvent::Notice {
-                    title: "检查更新".to_string(),
-                    message: format!(
-                        "发现新版本 v{}（{}）",
-                        plan.release.version, plan.asset.name
-                    ),
-                    is_error: false,
+                self.emit(WorkerEvent::UpdatePrompt {
+                    version: plan.release.version.to_string(),
+                    notes: plan.release.notes.clone(),
                 });
                 return;
             }
@@ -730,7 +732,7 @@ impl WorkerState {
         match result {
             Ok(CheckOutcome::Available(plan)) => {
                 let version = plan.release.version.to_string();
-                let asset_name = plan.asset.name.clone();
+                let notes = plan.release.notes.clone();
                 self.update_plan = Some(*plan);
                 self.snapshot.update = UpdateStatus::Available {
                     version: version.clone(),
@@ -738,11 +740,7 @@ impl WorkerState {
                 self.log.write(&format!("发现新版本：v{version}"));
                 self.emit_snapshot();
                 if manual {
-                    self.emit(WorkerEvent::Notice {
-                        title: "检查更新".to_string(),
-                        message: format!("发现新版本 v{version}（{asset_name}）"),
-                        is_error: false,
-                    });
+                    self.emit(WorkerEvent::UpdatePrompt { version, notes });
                 }
             }
             Ok(CheckOutcome::UpToDate { .. }) => {
@@ -769,6 +767,168 @@ impl WorkerState {
                         is_error: true,
                     });
                 }
+            }
+        }
+    }
+
+    fn spawn_update_install(&mut self) {
+        if self.update_in_flight {
+            return;
+        }
+        let Some(plan) = self.update_plan.clone() else {
+            return;
+        };
+        if self.probe_in_flight {
+            self.emit(WorkerEvent::Notice {
+                title: "立即升级".to_string(),
+                message: "正在执行模型操作，请稍后再试".to_string(),
+                is_error: false,
+            });
+            return;
+        }
+
+        let current_exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.emit(WorkerEvent::Notice {
+                    title: "升级失败".to_string(),
+                    message: format!("无法定位当前程序路径：{error}"),
+                    is_error: true,
+                });
+                return;
+            }
+        };
+        let Some(exe_dir) = current_exe.parent().map(Path::to_path_buf) else {
+            self.emit(WorkerEvent::Notice {
+                title: "升级失败".to_string(),
+                message: "程序所在目录不可写，请手动下载新版本".to_string(),
+                is_error: true,
+            });
+            return;
+        };
+
+        self.update_in_flight = true;
+        self.snapshot.update = UpdateStatus::Downloading { percent: None };
+        self.log
+            .write(&format!("开始下载更新：v{}", plan.release.version));
+        self.emit_snapshot();
+
+        let client = self.update_client.clone();
+        let internal_tx = self.internal_tx.clone();
+        self.bg_tasks.spawn(async move {
+            let writable_dir = exe_dir.clone();
+            match tokio::task::spawn_blocking(move || updater::check_writable(&writable_dir)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    let _ = internal_tx.send(InternalEvent::UpdateInstallFinished(Err(msg)));
+                    return;
+                }
+                Err(join_err) => {
+                    let _ = internal_tx.send(InternalEvent::UpdateInstallFinished(Err(format!(
+                        "目录检查失败：{join_err}"
+                    ))));
+                    return;
+                }
+            }
+
+            let temp_dir = std::env::temp_dir().join(format!(
+                "GoForBuddy-update-{}-{}",
+                plan.release.version,
+                std::process::id()
+            ));
+            let mut temp_guard = TempDirGuard::new(temp_dir.clone());
+
+            let mut last_percent: Option<Option<u8>> = None;
+            let progress_tx = internal_tx.clone();
+            let zip_path = match client
+                .download_verified(&plan, &temp_dir, |downloaded, total| {
+                    let next_pct = compute_percent(downloaded, total);
+                    if last_percent != Some(next_pct) {
+                        last_percent = Some(next_pct);
+                        let _ = progress_tx
+                            .send(InternalEvent::UpdateDownloadProgress { percent: next_pct });
+                    }
+                })
+                .await
+            {
+                Ok(path) => path,
+                Err(error) => {
+                    drop(temp_guard);
+                    let _ = internal_tx
+                        .send(InternalEvent::UpdateInstallFinished(Err(error.to_string())));
+                    return;
+                }
+            };
+
+            let _ = internal_tx.send(InternalEvent::UpdateInstalling);
+
+            // Hand ownership of temp_dir cleanup to the blocking install task so
+            // extraction, swap, and relaunch run atomically without mid-flight cancellation.
+            temp_guard.disarm();
+            let install_temp_dir = temp_dir.clone();
+            let install_exe = current_exe.clone();
+            let old_pid = std::process::id();
+            let install_result = tokio::task::spawn_blocking(move || {
+                let result = (|| -> Result<(), String> {
+                    updater::cleanup_stale(&install_exe);
+                    let staged_new = updater::new_path(&install_exe);
+                    updater::extract_exe_from_zip(&zip_path, &staged_new)?;
+                    updater::swap_executable(&install_exe)?;
+                    if let Err(spawn_err) = updater::spawn_after_update(&install_exe, old_pid) {
+                        let _ = updater::rollback_swap(&install_exe);
+                        return Err(spawn_err);
+                    }
+                    Ok(())
+                })();
+
+                let _ = std::fs::remove_dir_all(&install_temp_dir);
+                if result.is_err() {
+                    let _ = std::fs::remove_file(updater::new_path(&install_exe));
+                }
+                result
+            })
+            .await;
+
+            let final_result = match install_result {
+                Ok(res) => res,
+                Err(join_err) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let _ = std::fs::remove_file(updater::new_path(&current_exe));
+                    Err(format!("安装任务异常中止：{join_err}"))
+                }
+            };
+            let _ = internal_tx.send(InternalEvent::UpdateInstallFinished(final_result));
+        });
+    }
+
+    fn handle_update_install_finished(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                let ver = self
+                    .update_plan
+                    .as_ref()
+                    .map(|p| p.release.version.to_string())
+                    .unwrap_or_default();
+                self.log
+                    .write(&format!("开始升级到 v{ver}，应用将退出并自动重启"));
+                self.emit(WorkerEvent::RestartForUpdate);
+            }
+            Err(error) => {
+                self.update_in_flight = false;
+                self.snapshot.update = match self.update_plan.as_ref() {
+                    Some(plan) => UpdateStatus::Available {
+                        version: plan.release.version.to_string(),
+                    },
+                    None => UpdateStatus::Idle,
+                };
+                self.log.write(&format!("升级失败：{error}"));
+                self.emit_snapshot();
+                self.emit(WorkerEvent::Notice {
+                    title: "升级失败".to_string(),
+                    message: error,
+                    is_error: true,
+                });
             }
         }
     }
@@ -937,6 +1097,9 @@ async fn run_worker(
                     UiCmd::CheckUpdate { manual } => {
                         state.spawn_update_check(manual);
                     }
+                    UiCmd::InstallUpdate => {
+                        state.spawn_update_install();
+                    }
                     UiCmd::Shutdown => {
                         state.shutdown().await;
                         break;
@@ -992,6 +1155,21 @@ async fn run_worker(
                     InternalEvent::UpdateChecked { manual, result } => {
                         state.handle_update_checked(manual, result);
                     }
+                    InternalEvent::UpdateDownloadProgress { percent } => {
+                        if state.update_in_flight {
+                            state.snapshot.update = UpdateStatus::Downloading { percent };
+                            state.emit_snapshot();
+                        }
+                    }
+                    InternalEvent::UpdateInstalling => {
+                        if state.update_in_flight {
+                            state.snapshot.update = UpdateStatus::Installing;
+                            state.emit_snapshot();
+                        }
+                    }
+                    InternalEvent::UpdateInstallFinished(result) => {
+                        state.handle_update_install_finished(result);
+                    }
                 }
             }
             Some(_) = state.bg_tasks.join_next(), if !state.bg_tasks.is_empty() => {}
@@ -1001,6 +1179,32 @@ async fn run_worker(
             _ = update_tick.tick() => {
                 state.spawn_update_check(false);
             }
+        }
+    }
+}
+
+fn compute_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&len| len > 0)?;
+    let pct = ((downloaded as u128 * 100) / (total as u128)).min(100) as u8;
+    Some(pct)
+}
+
+struct TempDirGuard(Option<std::path::PathBuf>);
+
+impl TempDirGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -1127,14 +1331,75 @@ mod tests {
             .iter()
             .all(|e| !matches!(e, WorkerEvent::Notice { .. })));
 
-        // 2. Manual click when already Available emits Notice without re-fetching.
+        // 2. Manual click when already Available emits UpdatePrompt without re-fetching.
         state.spawn_update_check(true);
         assert!(!state.update_in_flight);
         assert!(state.bg_tasks.is_empty());
         let events: Vec<_> = event_rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(
             e,
-            WorkerEvent::Notice { message, is_error: false, .. } if message.contains("v0.5.0")
+            WorkerEvent::UpdatePrompt { version, notes }
+                if version == "0.5.0" && notes == "bug fixes"
+        )));
+
+        // 2b. InstallUpdate is blocked while probe_in_flight is true, keeping Available.
+        state.probe_in_flight = true;
+        state.spawn_update_install();
+        assert!(!state.update_in_flight);
+        assert!(state.bg_tasks.is_empty());
+        assert_eq!(
+            state.snapshot.update,
+            crate::app::UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: false, .. }
+                if message == "正在执行模型操作，请稍后再试"
+        )));
+        state.probe_in_flight = false;
+
+        // 2c. Install error restores Available and emits error Notice; success emits RestartForUpdate.
+        state.update_in_flight = true;
+        state.snapshot.update = crate::app::UpdateStatus::Installing;
+        state.handle_update_install_finished(Err("安装包校验失败".to_string()));
+        assert!(!state.update_in_flight);
+        assert_eq!(
+            state.snapshot.update,
+            crate::app::UpdateStatus::Available {
+                version: "0.5.0".to_string()
+            }
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Notice { message, is_error: true, .. } if message == "安装包校验失败"
+        )));
+
+        state.update_in_flight = true;
+        state.snapshot.update = crate::app::UpdateStatus::Installing;
+        state.handle_update_install_finished(Ok(()));
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::RestartForUpdate)));
+        state.update_in_flight = false;
+
+        // 2d. Manual check discovering Available also emits UpdatePrompt.
+        state.update_in_flight = true;
+        state.handle_update_checked(
+            true,
+            Ok(goforbuddy_core::update::CheckOutcome::Available(Box::new(
+                sample_plan.clone(),
+            ))),
+        );
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::UpdatePrompt { version, notes }
+                if version == "0.5.0" && notes == "bug fixes"
         )));
 
         // 3. Single-flight: while update_in_flight is true, spawn_update_check does nothing.
@@ -1178,5 +1443,15 @@ mod tests {
         )));
 
         log_sink.shutdown();
+    }
+
+    #[test]
+    fn compute_percent_handles_known_and_unknown_totals() {
+        assert_eq!(compute_percent(0, Some(100)), Some(0));
+        assert_eq!(compute_percent(50, Some(200)), Some(25));
+        assert_eq!(compute_percent(200, Some(200)), Some(100));
+        assert_eq!(compute_percent(250, Some(200)), Some(100));
+        assert_eq!(compute_percent(10, Some(0)), None);
+        assert_eq!(compute_percent(10, None), None);
     }
 }

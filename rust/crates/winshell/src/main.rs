@@ -15,17 +15,23 @@ mod platform;
 mod theme;
 #[cfg(windows)]
 mod tray;
+mod updater;
 mod worker;
 
-use std::{env, process};
+use std::{env, process, time::Duration};
 
 fn main() {
-    let env_map = platform::collect_environment();
     let args: Vec<String> = env::args().skip(1).collect();
-    if let Some(first) = args.first() {
+    let env_map = if let Some(old_pid) = updater::parse_after_update(&args) {
+        let _ = updater::wait_for_pid_exit(old_pid, Duration::from_secs(15));
+        platform::collect_environment()
+    } else if let Some(first) = args.first() {
+        let env_map = platform::collect_environment();
         let code = cli::run_cli(first, &env_map);
         process::exit(code);
-    }
+    } else {
+        platform::collect_environment()
+    };
 
     #[cfg(windows)]
     {
@@ -35,6 +41,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
+        let _ = env_map;
         eprintln!("GoForBuddy GUI tray shell is only available on Windows. Use CLI flags such as --version or --serve.");
         process::exit(2);
     }
@@ -62,9 +69,10 @@ mod gui {
                     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
                     GetWindowLongPtrW, IsDialogMessageW, MessageBoxW, PostMessageW,
                     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
-                    TranslateMessage, GWLP_USERDATA, MB_ICONERROR, MB_ICONINFORMATION,
-                    MB_ICONWARNING, MB_OK, MSG, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-                    WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW, WS_EX_LEFT, WS_OVERLAPPED,
+                    TranslateMessage, GWLP_USERDATA, IDYES, MB_ICONERROR, MB_ICONINFORMATION,
+                    MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MSG, WM_APP, WM_CLOSE,
+                    WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW, WS_EX_LEFT,
+                    WS_OVERLAPPED,
                 },
             },
         },
@@ -79,6 +87,7 @@ mod gui {
         log_sink::LogSink,
         platform::{self, SingleInstanceGuard, HOST_WINDOW_CLASS},
         tray::{MenuCommand, TrayController, WM_TRAYICON},
+        updater,
         worker::WorkerHandle,
     };
 
@@ -204,15 +213,23 @@ mod gui {
                 return 0;
             }
             Err(error) => {
-                show_message_box(HWND::default(), "启动失败", &error, MB_OK | MB_ICONERROR);
+                let _ = show_message_box(HWND::default(), "启动失败", &error, MB_OK | MB_ICONERROR);
                 return 1;
             }
         };
 
+        if let Ok(current_exe) = std::env::current_exe() {
+            let _ = std::thread::Builder::new()
+                .name("gfb-update-cleanup".to_string())
+                .spawn(move || {
+                    updater::cleanup_stale_with_retry(&current_exe, 5, Duration::from_millis(200));
+                });
+        }
+
         let paths = match platform::resolve_paths(env_map) {
             Ok(paths) => paths,
             Err(error) => {
-                show_message_box(
+                let _ = show_message_box(
                     HWND::default(),
                     "路径初始化失败",
                     &error.to_string(),
@@ -260,7 +277,7 @@ mod gui {
         } {
             Ok(hwnd) => hwnd,
             Err(error) => {
-                show_message_box(
+                let _ = show_message_box(
                     HWND::default(),
                     "创建宿主窗口失败",
                     &error.to_string(),
@@ -349,13 +366,15 @@ mod gui {
         }
     }
 
-    fn show_modal_dialog(owner: HWND, modal: &ModalDialog) {
+    fn show_modal_dialog(owner: HWND, modal: &ModalDialog) -> bool {
         let flags = match modal.kind {
             ModalKind::Info => MB_OK | MB_ICONINFORMATION,
             ModalKind::Warning => MB_OK | MB_ICONWARNING,
             ModalKind::Error => MB_OK | MB_ICONERROR,
+            ModalKind::UpdateConfirm => MB_YESNO | MB_ICONINFORMATION,
         };
-        show_message_box(owner, &modal.title, &modal.message, flags);
+        let result = show_message_box(owner, &modal.title, &modal.message, flags);
+        modal.kind == ModalKind::UpdateConfirm && result == IDYES
     }
 
     fn show_message_box(
@@ -363,12 +382,10 @@ mod gui {
         title: &str,
         message: &str,
         flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
-    ) {
+    ) -> MESSAGEBOX_RESULT {
         let t = platform::wide_null(title);
         let m = platform::wide_null(message);
-        unsafe {
-            MessageBoxW(Some(owner), PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags);
-        }
+        unsafe { MessageBoxW(Some(owner), PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags) }
     }
 
     unsafe extern "system" fn host_wnd_proc(
@@ -400,9 +417,14 @@ mod gui {
                 match outcome {
                     DrainOutcome::Idle => {}
                     DrainOutcome::ShowModal(modal) => {
-                        show_modal_dialog(hwnd, &modal);
-                        let should_redrain = host_state_mut(hwnd)
-                            .is_some_and(|state| state.loop_state.finish_modal());
+                        let confirmed_update = show_modal_dialog(hwnd, &modal);
+                        let should_redrain = host_state_mut(hwnd).is_some_and(|state| {
+                            let redrain = state.loop_state.finish_modal();
+                            if confirmed_update {
+                                state.worker.send(UiCmd::InstallUpdate);
+                            }
+                            redrain
+                        });
                         if should_redrain {
                             let _ =
                                 PostMessageW(Some(hwnd), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0));

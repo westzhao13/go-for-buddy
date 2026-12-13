@@ -210,6 +210,7 @@ pub enum UiCmd {
     LoadApiKey,
     SaveApiKey { key: String, test_after: bool },
     CheckUpdate { manual: bool },
+    InstallUpdate,
     Shutdown,
 }
 
@@ -228,6 +229,11 @@ pub enum WorkerEvent {
         message: String,
         is_error: bool,
     },
+    UpdatePrompt {
+        version: String,
+        notes: String,
+    },
+    RestartForUpdate,
     ShutdownComplete,
 }
 
@@ -236,6 +242,7 @@ pub enum ModalKind {
     Info,
     Warning,
     Error,
+    UpdateConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +377,19 @@ impl HostLoopState {
                         message,
                         kind,
                     });
+                }
+                WorkerEvent::UpdatePrompt { version, notes } => {
+                    self.modal_open = true;
+                    let (title, message) = update_prompt_text(&version, &notes);
+                    return DrainOutcome::ShowModal(ModalDialog {
+                        title,
+                        message,
+                        kind: ModalKind::UpdateConfirm,
+                    });
+                }
+                WorkerEvent::RestartForUpdate => {
+                    self.close_pending = true;
+                    return DrainOutcome::PostClose;
                 }
                 WorkerEvent::ShutdownComplete => {
                     self.worker_shutdown_complete = true;
@@ -752,5 +772,81 @@ mod tests {
             body_empty,
             "升级会重启 Go for Buddy，代理会短暂中断；API Key、配置和缓存保留。\n\n点击「是」开始升级。"
         );
+    }
+
+    #[test]
+    fn update_prompt_shows_confirm_modal_and_blocks_reentrancy() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerEvent::UpdatePrompt {
+            version: "0.5.0".to_string(),
+            notes: "- 修复若干问题".to_string(),
+        })
+        .unwrap();
+        tx.send(WorkerEvent::Notice {
+            title: "后续提示".to_string(),
+            message: "排队等待".to_string(),
+            is_error: false,
+        })
+        .unwrap();
+
+        let mut loop_state = HostLoopState::new();
+        let outcome = loop_state.drain_worker_events(&rx, |_| {});
+        let (expected_title, expected_message) = update_prompt_text("0.5.0", "- 修复若干问题");
+        assert_eq!(
+            outcome,
+            DrainOutcome::ShowModal(ModalDialog {
+                title: expected_title,
+                message: expected_message,
+                kind: ModalKind::UpdateConfirm,
+            })
+        );
+        assert!(!loop_state.can_handle_tray_input());
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| {}),
+            DrainOutcome::Idle
+        );
+
+        assert!(loop_state.finish_modal());
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| {}),
+            DrainOutcome::ShowModal(ModalDialog {
+                title: "后续提示".to_string(),
+                message: "排队等待".to_string(),
+                kind: ModalKind::Info,
+            })
+        );
+    }
+
+    #[test]
+    fn restart_for_update_stops_draining_and_requires_worker_shutdown() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerEvent::Snapshot(Box::new(AppSnapshot::initial(
+            8787, true, false,
+        ))))
+        .unwrap();
+        tx.send(WorkerEvent::RestartForUpdate).unwrap();
+        tx.send(WorkerEvent::Notice {
+            title: "不应弹出".to_string(),
+            message: "重启退出后必须忽略".to_string(),
+            is_error: false,
+        })
+        .unwrap();
+
+        let mut loop_state = HostLoopState::new();
+        let mut applied = 0usize;
+        let outcome = loop_state.drain_worker_events(&rx, |_| applied += 1);
+        assert_eq!(applied, 1);
+        assert_eq!(outcome, DrainOutcome::PostClose);
+        assert!(!loop_state.can_handle_tray_input());
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| applied += 1),
+            DrainOutcome::Idle
+        );
+        assert_eq!(applied, 1);
+
+        // Unlike ShutdownComplete, RestartForUpdate has not yet stopped the worker/proxy,
+        // so WM_CLOSE must still send UiCmd::Shutdown and wait for clean shutdown.
+        assert_eq!(loop_state.begin_quit(), Some(false));
+        assert_eq!(loop_state.begin_quit(), None);
     }
 }
