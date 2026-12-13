@@ -4,3 +4,4 @@ dist/
 *.bak-*
 .build/
 rust/target/
+.scratch/
