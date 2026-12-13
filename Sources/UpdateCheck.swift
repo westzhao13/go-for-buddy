@@ -140,7 +140,7 @@ enum UpdateMenuState: Equatable {
     }
 }
 
-private final class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
+private class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
     private let allowLoopbackHTTP: Bool
     private let maxRedirects = 10
     private let lock = NSLock()
@@ -213,6 +213,295 @@ private final class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private final class ChecksumsDataDelegate: UpdateRedirectDelegate, URLSessionDataDelegate {
+    private let maxBytes: Int
+    private let completion: (Result<Data, UpdateError>) -> Void
+    private let stateLock = NSLock()
+    private var buffer = Data()
+    private var tooLarge = false
+    private var earlyStatusError: UpdateError?
+    private var completed = false
+
+    init(
+        allowLoopbackHTTP: Bool,
+        maxBytes: Int,
+        completion: @escaping (Result<Data, UpdateError>) -> Void
+    ) {
+        self.maxBytes = maxBytes
+        self.completion = completion
+        super.init(allowLoopbackHTTP: allowLoopbackHTTP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            stateLock.lock()
+            earlyStatusError = UpdateCheck.mapHTTPStatus(http.statusCode)
+            stateLock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            stateLock.lock()
+            tooLarge = true
+            stateLock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stateLock.lock()
+        if buffer.count + data.count > maxBytes {
+            tooLarge = true
+            stateLock.unlock()
+            dataTask.cancel()
+            return
+        }
+        buffer.append(data)
+        stateLock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stateLock.lock()
+        guard !completed else {
+            stateLock.unlock()
+            return
+        }
+        completed = true
+        let isTooLarge = tooLarge
+        let statusError = earlyStatusError
+        let data = buffer
+        stateLock.unlock()
+
+        if let rejected = rejectedRedirectURL {
+            completion(.failure(.insecureURL(rejected)))
+            return
+        }
+        if tooManyRedirects {
+            completion(.failure(.network("重定向次数过多")))
+            return
+        }
+        if let statusError = statusError {
+            completion(.failure(statusError))
+            return
+        }
+        if isTooLarge || data.count > maxBytes {
+            completion(.failure(.tooLarge))
+            return
+        }
+        if let error = error {
+            completion(.failure(.network(SensitiveData.redact(error.localizedDescription))))
+            return
+        }
+        guard let http = task.response as? HTTPURLResponse else {
+            completion(.failure(.network("无效的 HTTP 响应")))
+            return
+        }
+        guard http.statusCode == 200 else {
+            completion(.failure(UpdateCheck.mapHTTPStatus(http.statusCode)))
+            return
+        }
+        completion(.success(data))
+    }
+}
+
+private final class PackageDownloadDelegate: UpdateRedirectDelegate, URLSessionDownloadDelegate {
+    private let destinationDir: URL
+    private let assetName: String
+    private let expectedHash: String
+    private let maxBytes: Int64
+    private let progress: (Int?) -> Void
+    private let completion: (Result<URL, UpdateError>) -> Void
+    private let stateLock = NSLock()
+    private var tooLarge = false
+    private var earlyStatusError: UpdateError?
+    private var lastReportedPercent: Int?
+    private var reportedUnknownProgress = false
+    private var downloadResult: Result<URL, UpdateError>?
+    private var completed = false
+
+    private var partURL: URL {
+        destinationDir.appendingPathComponent(assetName + ".part")
+    }
+
+    private var finalURL: URL {
+        destinationDir.appendingPathComponent(assetName)
+    }
+
+    init(
+        allowLoopbackHTTP: Bool,
+        destinationDir: URL,
+        assetName: String,
+        expectedHash: String,
+        maxBytes: Int64,
+        progress: @escaping (Int?) -> Void,
+        completion: @escaping (Result<URL, UpdateError>) -> Void
+    ) {
+        self.destinationDir = destinationDir
+        self.assetName = assetName
+        self.expectedHash = expectedHash
+        self.maxBytes = maxBytes
+        self.progress = progress
+        self.completion = completion
+        super.init(allowLoopbackHTTP: allowLoopbackHTTP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            stateLock.lock()
+            earlyStatusError = UpdateCheck.mapHTTPStatus(http.statusCode)
+            stateLock.unlock()
+            downloadTask.cancel()
+            return
+        }
+
+        if totalBytesExpectedToWrite > maxBytes || totalBytesWritten > maxBytes {
+            stateLock.lock()
+            tooLarge = true
+            stateLock.unlock()
+            downloadTask.cancel()
+            return
+        }
+
+        var eventToEmit: (shouldEmit: Bool, value: Int?) = (false, nil)
+        stateLock.lock()
+        if totalBytesExpectedToWrite > 0 {
+            let pct = Int(min(100, max(0, (totalBytesWritten * 100) / totalBytesExpectedToWrite)))
+            if lastReportedPercent != pct {
+                lastReportedPercent = pct
+                eventToEmit = (true, pct)
+            }
+        } else if !reportedUnknownProgress {
+            reportedUnknownProgress = true
+            eventToEmit = (true, nil)
+        }
+        stateLock.unlock()
+
+        if eventToEmit.shouldEmit {
+            progress(eventToEmit.value)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        stateLock.lock()
+        let alreadyAborted = tooLarge || earlyStatusError != nil
+        stateLock.unlock()
+        if alreadyAborted || rejectedRedirectURL != nil || tooManyRedirects {
+            return
+        }
+
+        guard let http = downloadTask.response as? HTTPURLResponse else {
+            setDownloadResult(.failure(.network("无效的 HTTP 响应")))
+            return
+        }
+        guard http.statusCode == 200 else {
+            setDownloadResult(.failure(UpdateCheck.mapHTTPStatus(http.statusCode)))
+            return
+        }
+        if http.expectedContentLength > maxBytes {
+            stateLock.lock()
+            tooLarge = true
+            stateLock.unlock()
+            return
+        }
+
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: location.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+           fileSize > maxBytes {
+            stateLock.lock()
+            tooLarge = true
+            stateLock.unlock()
+            return
+        }
+
+        do {
+            try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+            try? fm.removeItem(at: partURL)
+            try fm.moveItem(at: location, to: partURL)
+        } catch {
+            try? fm.removeItem(at: partURL)
+            setDownloadResult(.failure(.io(SensitiveData.redact(error.localizedDescription))))
+            return
+        }
+
+        do {
+            let actualHash = try UpdateCheck.sha256Hex(fileAt: partURL)
+            guard actualHash == expectedHash else {
+                try? fm.removeItem(at: partURL)
+                setDownloadResult(.failure(.checksumMismatch))
+                return
+            }
+            try? fm.removeItem(at: finalURL)
+            try fm.moveItem(at: partURL, to: finalURL)
+            setDownloadResult(.success(finalURL))
+        } catch let err as UpdateError {
+            try? fm.removeItem(at: partURL)
+            setDownloadResult(.failure(err))
+        } catch {
+            try? fm.removeItem(at: partURL)
+            setDownloadResult(.failure(.io(SensitiveData.redact(error.localizedDescription))))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stateLock.lock()
+        guard !completed else {
+            stateLock.unlock()
+            return
+        }
+        completed = true
+        let isTooLarge = tooLarge
+        let statusError = earlyStatusError
+        let finished = downloadResult
+        stateLock.unlock()
+
+        let finalResult: Result<URL, UpdateError>
+        if let rejected = rejectedRedirectURL {
+            finalResult = .failure(.insecureURL(rejected))
+        } else if tooManyRedirects {
+            finalResult = .failure(.network("重定向次数过多"))
+        } else if let statusError = statusError {
+            finalResult = .failure(statusError)
+        } else if isTooLarge {
+            finalResult = .failure(.tooLarge)
+        } else if let finished = finished {
+            finalResult = finished
+        } else if let error = error {
+            finalResult = .failure(.network(SensitiveData.redact(error.localizedDescription)))
+        } else {
+            finalResult = .failure(.network("下载未完成"))
+        }
+
+        if case .failure = finalResult {
+            try? FileManager.default.removeItem(at: partURL)
+        }
+        completion(finalResult)
+    }
+
+    private func setDownloadResult(_ result: Result<URL, UpdateError>) {
+        stateLock.lock()
+        downloadResult = result
+        stateLock.unlock()
+    }
+}
+
 enum UpdateCheck {
     static let defaultEndpoint = URL(
         string: "https://api.github.com/repos/westzhao13/go-for-buddy/releases/latest"
@@ -220,6 +509,7 @@ enum UpdateCheck {
     static let apiEnvKey = "GOFORBUDDY_UPDATE_API"
     static let checksumsAssetName = "SHA256SUMS.txt"
     static let checkTimeout: TimeInterval = 15
+    static let downloadTimeout: TimeInterval = 300
     static let maxChecksumsBytes = 64 * 1024
     static let maxPackageBytes = 100 * 1024 * 1024
     static let promptMaxChars = 600
@@ -467,14 +757,153 @@ enum UpdateCheck {
             switch http.statusCode {
             case 200:
                 completion(parseRelease(data ?? Data()))
-            case 403, 429:
-                completion(.failure(.rateLimited))
-            case 404:
-                completion(.failure(.noRelease))
             default:
-                completion(.failure(.http(http.statusCode)))
+                completion(.failure(mapHTTPStatus(http.statusCode)))
             }
         }
+        task.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    static func download(
+        _ plan: UpdatePlan,
+        into dir: URL,
+        progress: @escaping (Int?) -> Void,
+        completion: @escaping (Result<URL, UpdateError>) -> Void
+    ) {
+        download(
+            plan,
+            into: dir,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxPackageBytes: Int64(maxPackageBytes),
+            progress: progress,
+            completion: completion
+        )
+    }
+
+    static func download(
+        _ plan: UpdatePlan,
+        into dir: URL,
+        allowLoopbackHTTP: Bool,
+        maxPackageBytes: Int64 = Int64(maxPackageBytes),
+        progress: @escaping (Int?) -> Void,
+        completion: @escaping (Result<URL, UpdateError>) -> Void
+    ) {
+        guard isAllowed(plan.checksums.downloadURL, allowLoopbackHTTP: allowLoopbackHTTP) else {
+            completion(.failure(.insecureURL(plan.checksums.downloadURL.absoluteString)))
+            return
+        }
+        guard isAllowed(plan.asset.downloadURL, allowLoopbackHTTP: allowLoopbackHTTP) else {
+            completion(.failure(.insecureURL(plan.asset.downloadURL.absoluteString)))
+            return
+        }
+
+        fetchChecksums(
+            from: plan.checksums.downloadURL,
+            allowLoopbackHTTP: allowLoopbackHTTP
+        ) { checksumResult in
+            switch checksumResult {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let data):
+                guard let text = String(data: data, encoding: .utf8) else {
+                    completion(.failure(.checksumMismatch))
+                    return
+                }
+                let table = parseChecksums(text)
+                guard let expectedHash = table[plan.asset.name] else {
+                    completion(.failure(.checksumMismatch))
+                    return
+                }
+                downloadPackage(
+                    from: plan.asset.downloadURL,
+                    assetName: plan.asset.name,
+                    expectedHash: expectedHash,
+                    into: dir,
+                    allowLoopbackHTTP: allowLoopbackHTTP,
+                    maxPackageBytes: maxPackageBytes,
+                    progress: progress,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    fileprivate static func mapHTTPStatus(_ statusCode: Int) -> UpdateError {
+        switch statusCode {
+        case 403, 429:
+            return .rateLimited
+        case 404:
+            return .noRelease
+        default:
+            return .http(statusCode)
+        }
+    }
+
+    private static func makeSessionConfig(timeout: TimeInterval, url: URL) -> URLSessionConfiguration {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = timeout
+        sessionConfig.timeoutIntervalForResource = timeout
+        if let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" {
+            sessionConfig.connectionProxyDictionary = [:]
+        }
+        if let protocolClasses = urlProtocolClasses {
+            sessionConfig.protocolClasses = protocolClasses
+        }
+        return sessionConfig
+    }
+
+    private static func fetchChecksums(
+        from url: URL,
+        allowLoopbackHTTP: Bool,
+        completion: @escaping (Result<Data, UpdateError>) -> Void
+    ) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = checkTimeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
+
+        let sessionConfig = makeSessionConfig(timeout: checkTimeout, url: url)
+        let delegate = ChecksumsDataDelegate(
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxBytes: maxChecksumsBytes,
+            completion: completion
+        )
+        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    private static func downloadPackage(
+        from url: URL,
+        assetName: String,
+        expectedHash: String,
+        into dir: URL,
+        allowLoopbackHTTP: Bool,
+        maxPackageBytes: Int64,
+        progress: @escaping (Int?) -> Void,
+        completion: @escaping (Result<URL, UpdateError>) -> Void
+    ) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = downloadTimeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
+
+        let sessionConfig = makeSessionConfig(timeout: downloadTimeout, url: url)
+        let delegate = PackageDownloadDelegate(
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            destinationDir: dir,
+            assetName: assetName,
+            expectedHash: expectedHash,
+            maxBytes: maxPackageBytes,
+            progress: progress,
+            completion: completion
+        )
+        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        let task = session.downloadTask(with: request)
         task.resume()
         session.finishTasksAndInvalidate()
     }
