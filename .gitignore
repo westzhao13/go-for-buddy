@@ -5,3 +5,5 @@ dist/
 .build/
 rust/target/
 .scratch/
+__pycache__/
+*.pyc
