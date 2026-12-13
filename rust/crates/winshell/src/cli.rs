@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, time::Duration};
 use goforbuddy_core::{
     config::ConfigStore,
     paths::ResolvedPaths,
+    redact::Redactor,
     update::{CheckOutcome, Platform, UpdateError, Version},
     update_client::UpdateClient,
     workbuddy::WorkBuddyConfig,
@@ -28,6 +29,20 @@ use crate::{
 const CLI_HELP_FLAGS: &str =
     "--version | --status | --health | --models | --probe | --write-workbuddy | --check-update | --serve";
 
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime, i32> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            eprintln!("初始化运行时失败：{}", redact_cli_text(&error.to_string()));
+            1
+        })
+}
+
+fn redact_cli_text(text: &str) -> String {
+    Redactor::new(std::iter::empty::<&str>()).redact(text)
+}
+
 pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
     platform::attach_parent_console_if_needed();
 
@@ -37,15 +52,9 @@ pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
     }
 
     if command == "--check-update" {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+        let runtime = match build_cli_runtime() {
             Ok(rt) => rt,
-            Err(error) => {
-                eprintln!("初始化运行时失败：{error}");
-                return 1;
-            }
+            Err(code) => return code,
         };
         return runtime.block_on(cmd_check_update(env_map));
     }
@@ -53,21 +62,15 @@ pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
     let paths = match platform::resolve_paths(env_map) {
         Ok(paths) => paths,
         Err(error) => {
-            eprintln!("路径解析失败：{error}");
+            eprintln!("路径解析失败：{}", redact_cli_text(&error.to_string()));
             return 1;
         }
     };
     let port = platform::configured_port(env_map);
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_cli_runtime() {
         Ok(rt) => rt,
-        Err(error) => {
-            eprintln!("初始化运行时失败：{error}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     runtime.block_on(async move {
@@ -95,7 +98,7 @@ async fn cmd_check_update(env_map: &BTreeMap<String, String>) -> i32 {
     if code == 0 {
         println!("{message}");
     } else {
-        eprintln!("{message}");
+        eprintln!("{}", redact_cli_text(&message));
     }
     code
 }
@@ -113,7 +116,10 @@ fn format_check_update_outcome(
             ),
         ),
         Ok(CheckOutcome::UpToDate { .. }) => (0, format!("已是最新版本（v{current}）")),
-        Err(error) => (1, format!("检查更新失败：{error}")),
+        Err(error) => (
+            1,
+            format!("检查更新失败：{}", redact_cli_text(&error.to_string())),
+        ),
     }
 }
 
@@ -320,6 +326,16 @@ mod tests {
             format_check_update_outcome(current, Err(UpdateError::RateLimited)),
             (1, "检查更新失败：GitHub 接口限流，请稍后再试".to_string())
         );
+
+        let (code, redacted_msg) = format_check_update_outcome(
+            current,
+            Err(UpdateError::Install(
+                "访问 https://example.com?token=supersecret123456 失败".to_string(),
+            )),
+        );
+        assert_eq!(code, 1);
+        assert!(!redacted_msg.contains("supersecret123456"));
+        assert!(redacted_msg.contains("token=<redacted>"));
     }
 
     #[test]

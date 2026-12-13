@@ -325,3 +325,24 @@ fn error_display_messages_match_spec() {
         "下载地址不安全：http://example.com"
     );
 }
+
+#[test]
+fn insecure_url_error_redacts_embedded_secrets() {
+    let raw = "http://example.com/releases/latest?token=supersecret123456&user=alice@example.com";
+    let err = ensure_allowed_url(raw, false).expect_err("insecure HTTP URL must fail");
+    let UpdateError::InsecureUrl(redacted) = err else {
+        panic!("expected InsecureUrl, got {err:?}");
+    };
+    assert!(
+        !redacted.contains("supersecret123456"),
+        "token must be redacted: {redacted}"
+    );
+    assert!(
+        !redacted.contains("alice@example.com"),
+        "email must be redacted: {redacted}"
+    );
+    assert!(
+        redacted.contains("token=<redacted>"),
+        "expected token redaction marker: {redacted}"
+    );
+}

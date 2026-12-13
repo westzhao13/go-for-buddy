@@ -418,10 +418,15 @@ mod gui {
                     DrainOutcome::Idle => {}
                     DrainOutcome::ShowModal(modal) => {
                         let confirmed_update = show_modal_dialog(hwnd, &modal);
+                        let is_update_confirm = modal.kind == ModalKind::UpdateConfirm;
                         let should_redrain = host_state_mut(hwnd).is_some_and(|state| {
                             let redrain = state.loop_state.finish_modal();
-                            if confirmed_update {
-                                state.worker.send(UiCmd::InstallUpdate);
+                            if is_update_confirm {
+                                if confirmed_update {
+                                    state.worker.send(UiCmd::InstallUpdate);
+                                } else {
+                                    state.worker.send(UiCmd::UpdatePromptDismissed);
+                                }
                             }
                             redrain
                         });

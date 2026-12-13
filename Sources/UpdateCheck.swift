@@ -213,7 +213,7 @@ private class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private final class ChecksumsDataDelegate: UpdateRedirectDelegate, URLSessionDataDelegate {
+private final class BoundedDataDelegate: UpdateRedirectDelegate, URLSessionDataDelegate {
     private let maxBytes: Int
     private let completion: (Result<Data, UpdateError>) -> Void
     private let stateLock = NSLock()
@@ -506,10 +506,14 @@ enum UpdateCheck {
     static let defaultEndpoint = URL(
         string: "https://api.github.com/repos/westzhao13/go-for-buddy/releases/latest"
     )!
+    static let defaultReleasesPageURL = URL(
+        string: "https://github.com/westzhao13/go-for-buddy/releases/latest"
+    )!
     static let apiEnvKey = "GOFORBUDDY_UPDATE_API"
     static let checksumsAssetName = "SHA256SUMS.txt"
     static let checkTimeout: TimeInterval = 15
     static let downloadTimeout: TimeInterval = 300
+    static let maxReleaseBytes = 512 * 1024
     static let maxChecksumsBytes = 64 * 1024
     static let maxPackageBytes = 100 * 1024 * 1024
     static let promptMaxChars = 600
@@ -528,10 +532,6 @@ enum UpdateCheck {
 
     static var allowLoopbackHTTP: Bool {
         configuredEndpoint().allowLoopbackHTTP
-    }
-
-    static var endpoint: URL {
-        configuredEndpoint().url ?? defaultEndpoint
     }
 
     private static func configuredEndpoint(
@@ -666,6 +666,13 @@ enum UpdateCheck {
         return host.hasSuffix(suffix) && host.count > suffix.count && !host.hasPrefix(".")
     }
 
+    static func safeReleasePageURL(from url: URL?) -> URL {
+        guard let url = url, isAllowed(url, allowLoopbackHTTP: false) else {
+            return defaultReleasesPageURL
+        }
+        return url
+    }
+
     static func promptText(version: String, notes: String) -> (title: String, body: String) {
         let title = "升级到 v\(version)？"
         let intro = "升级会重启 Go for Buddy，代理会短暂中断；API Key、配置和缓存保留。"
@@ -699,6 +706,23 @@ enum UpdateCheck {
         return (title: title, body: "\(intro)\n\n\(finalNotes)")
     }
 
+    static func formatCLIResult(
+        current: AppVersion,
+        outcome: Result<UpdateCheckOutcome, UpdateError>
+    ) -> (exitCode: Int32, message: String) {
+        switch outcome {
+        case .success(.available(let plan)):
+            return (
+                0,
+                "当前 v\(current.description)，最新 v\(plan.release.version.description)：可升级（\(plan.asset.name)）"
+            )
+        case .success(.upToDate):
+            return (0, "已是最新版本（v\(current.description)）")
+        case .failure(let error):
+            return (1, "检查更新失败：\(error)")
+        }
+    }
+
     static func fetchLatest(completion: @escaping (Result<ReleaseInfo, UpdateError>) -> Void) {
         let config = configuredEndpoint()
         guard let url = config.url else {
@@ -725,44 +749,13 @@ enum UpdateCheck {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
 
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = checkTimeout
-        sessionConfig.timeoutIntervalForResource = checkTimeout
-        if let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" {
-            sessionConfig.connectionProxyDictionary = [:]
+        fetchBoundedData(
+            request: request,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxBytes: maxReleaseBytes
+        ) { result in
+            completion(result.flatMap(parseRelease))
         }
-        if let protocolClasses = urlProtocolClasses {
-            sessionConfig.protocolClasses = protocolClasses
-        }
-
-        let delegate = UpdateRedirectDelegate(allowLoopbackHTTP: allowLoopbackHTTP)
-        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request) { data, response, error in
-            if let rejected = delegate.rejectedRedirectURL {
-                completion(.failure(.insecureURL(rejected)))
-                return
-            }
-            if delegate.tooManyRedirects {
-                completion(.failure(.network("重定向次数过多")))
-                return
-            }
-            if let error = error {
-                completion(.failure(.network(SensitiveData.redact(error.localizedDescription))))
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
-                completion(.failure(.network("无效的 HTTP 响应")))
-                return
-            }
-            switch http.statusCode {
-            case 200:
-                completion(parseRelease(data ?? Data()))
-            default:
-                completion(.failure(mapHTTPStatus(http.statusCode)))
-            }
-        }
-        task.resume()
-        session.finishTasksAndInvalidate()
     }
 
     static func download(
@@ -853,6 +846,28 @@ enum UpdateCheck {
         return sessionConfig
     }
 
+    private static func fetchBoundedData(
+        request: URLRequest,
+        allowLoopbackHTTP: Bool,
+        maxBytes: Int,
+        completion: @escaping (Result<Data, UpdateError>) -> Void
+    ) {
+        guard let url = request.url else {
+            completion(.failure(.insecureURL("")))
+            return
+        }
+        let sessionConfig = makeSessionConfig(timeout: checkTimeout, url: url)
+        let delegate = BoundedDataDelegate(
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            maxBytes: maxBytes,
+            completion: completion
+        )
+        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
+        session.finishTasksAndInvalidate()
+    }
+
     private static func fetchChecksums(
         from url: URL,
         allowLoopbackHTTP: Bool,
@@ -864,16 +879,12 @@ enum UpdateCheck {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("GoForBuddy/\(Const.version)", forHTTPHeaderField: "User-Agent")
 
-        let sessionConfig = makeSessionConfig(timeout: checkTimeout, url: url)
-        let delegate = ChecksumsDataDelegate(
+        fetchBoundedData(
+            request: request,
             allowLoopbackHTTP: allowLoopbackHTTP,
             maxBytes: maxChecksumsBytes,
             completion: completion
         )
-        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request)
-        task.resume()
-        session.finishTasksAndInvalidate()
     }
 
     private static func downloadPackage(

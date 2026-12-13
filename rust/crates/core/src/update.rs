@@ -10,6 +10,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::redact::Redactor;
+
+pub(crate) fn redact_untrusted(text: &str) -> String {
+    Redactor::new(std::iter::empty::<&str>()).redact(text)
+}
+
 pub const DEFAULT_RELEASES_API: &str =
     "https://api.github.com/repos/westzhao13/go-for-buddy/releases/latest";
 pub const RELEASES_API_ENV: &str = "GOFORBUDDY_UPDATE_API";
@@ -232,13 +238,14 @@ pub fn parse_checksums(text: &str) -> BTreeMap<String, String> {
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String, UpdateError> {
-    let mut file = File::open(path).map_err(|error| UpdateError::Io(error.to_string()))?;
+    let mut file =
+        File::open(path).map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|error| UpdateError::Io(error.to_string()))?;
+            .map_err(|error| UpdateError::Io(redact_untrusted(&error.to_string())))?;
         if n == 0 {
             break;
         }
@@ -253,13 +260,13 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, UpdateError> {
 }
 
 pub fn ensure_allowed_url(url: &str, allow_loopback_http: bool) -> Result<(), UpdateError> {
-    let parsed = Url::parse(url).map_err(|_| UpdateError::InsecureUrl(url.to_string()))?;
+    let parsed = Url::parse(url).map_err(|_| UpdateError::InsecureUrl(redact_untrusted(url)))?;
     let Some(host) = parsed.host_str() else {
-        return Err(UpdateError::InsecureUrl(url.to_string()));
+        return Err(UpdateError::InsecureUrl(redact_untrusted(url)));
     };
     let host = host.to_ascii_lowercase();
     if host.is_empty() {
-        return Err(UpdateError::InsecureUrl(url.to_string()));
+        return Err(UpdateError::InsecureUrl(redact_untrusted(url)));
     }
 
     let allowed = match parsed.scheme() {
@@ -281,6 +288,6 @@ pub fn ensure_allowed_url(url: &str, allow_loopback_http: bool) -> Result<(), Up
     if allowed {
         Ok(())
     } else {
-        Err(UpdateError::InsecureUrl(url.to_string()))
+        Err(UpdateError::InsecureUrl(redact_untrusted(url)))
     }
 }

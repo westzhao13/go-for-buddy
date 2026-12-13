@@ -211,6 +211,7 @@ pub enum UiCmd {
     SaveApiKey { key: String, test_after: bool },
     CheckUpdate { manual: bool },
     InstallUpdate,
+    UpdatePromptDismissed,
     Shutdown,
 }
 
