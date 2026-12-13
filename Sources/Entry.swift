@@ -90,6 +90,38 @@ struct GoForBuddy {
                 exit(ModelCLI.run(modelsOnly: false, write: false))
             case "--write-workbuddy":
                 exit(ModelCLI.run(modelsOnly: false, write: true))
+            case "--check-update":
+                guard let current = AppVersion(Const.version) else {
+                    SensitiveData.print("检查更新失败：当前版本号无效")
+                    exit(1)
+                }
+                let semaphore = DispatchSemaphore(value: 0)
+                var fetchResult: Result<ReleaseInfo, UpdateError> = .failure(.network("检查更新超时"))
+                UpdateCheck.fetchLatest { result in
+                    fetchResult = result
+                    semaphore.signal()
+                }
+                _ = semaphore.wait(timeout: .now() + UpdateCheck.checkTimeout + 5)
+                let outcome = fetchResult.flatMap { release in
+                    UpdateCheck.evaluate(
+                        current: current,
+                        release: release,
+                        arch: UpdateCheck.currentArch
+                    )
+                }
+                switch outcome {
+                case .success(.available(let plan)):
+                    SensitiveData.print(
+                        "当前 v\(current.description)，最新 v\(plan.release.version.description)：可升级（\(plan.asset.name)）"
+                    )
+                    exit(0)
+                case .success(.upToDate):
+                    SensitiveData.print("已是最新版本（v\(current.description)）")
+                    exit(0)
+                case .failure(let error):
+                    SensitiveData.print("检查更新失败：\(error)")
+                    exit(1)
+                }
             default:
                 SensitiveData.print("未知参数：\(command)")
                 exit(2)

@@ -15,6 +15,7 @@ struct UnitTests {
         WorkBuddyAdapterTests.run()
         StatusIconTests.run()
         UsageClientTests.run()
+        UpdateCheckTests.run()
 
         if Assert.failures.isEmpty {
             print("✅ unit tests passed")
