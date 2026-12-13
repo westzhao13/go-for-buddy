@@ -7,6 +7,7 @@
 //! - blocking registry/shell/credential operations inside `spawn_blocking`.
 
 use std::{
+    collections::BTreeMap,
     io::ErrorKind,
     net::SocketAddr,
     sync::{mpsc as std_mpsc, Arc},
@@ -67,6 +68,20 @@ enum InternalEvent {
     ProxyExited(Result<(), ServeError>),
 }
 
+/// External clients and environment-derived dependencies injected into the
+/// background worker (extended by future features such as `UpdateClient`).
+pub struct WorkerDeps {
+    pub usage_client: UsageClient,
+}
+
+impl WorkerDeps {
+    pub fn from_env(_env_map: &BTreeMap<String, String>) -> Self {
+        Self {
+            usage_client: UsageClient::new(),
+        }
+    }
+}
+
 pub struct WorkerHandle {
     cmd_tx: tokio_mpsc::UnboundedSender<UiCmd>,
     thread: Option<ThreadJoinHandle<()>>,
@@ -76,6 +91,7 @@ impl WorkerHandle {
     pub fn spawn(
         paths: ResolvedPaths,
         port: u16,
+        env_map: BTreeMap<String, String>,
         log: LogHandle,
         event_tx: std_mpsc::Sender<WorkerEvent>,
         wake_ui: WakeUi,
@@ -88,7 +104,8 @@ impl WorkerHandle {
                     .enable_all()
                     .build()
                     .expect("failed to build tokio current_thread runtime");
-                runtime.block_on(run_worker(paths, port, log, cmd_rx, event_tx, wake_ui));
+                let fut = run_worker(paths, port, env_map, log, cmd_rx, event_tx, wake_ui);
+                runtime.block_on(fut);
             })
             .expect("failed to spawn worker thread");
 
@@ -672,11 +689,13 @@ impl WorkerState {
 async fn run_worker(
     paths: ResolvedPaths,
     port: u16,
+    env_map: BTreeMap<String, String>,
     log: LogHandle,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<UiCmd>,
     event_tx: std_mpsc::Sender<WorkerEvent>,
     wake_ui: WakeUi,
 ) {
+    let deps = WorkerDeps::from_env(&env_map);
     let settings = Settings::load(paths.settings_path()).unwrap_or_default();
     let config_store = ConfigStore::new(paths.config_dir.clone(), port);
     let startup_enabled = platform::is_startup_enabled();
@@ -695,7 +714,7 @@ async fn run_worker(
         wake_ui,
         internal_tx,
         loopback: loopback_client(),
-        usage_client: UsageClient::new(),
+        usage_client: deps.usage_client,
         config_store,
         settings,
         snapshot,
@@ -899,5 +918,15 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].id, "opencode-go");
         assert_eq!(result[1], custom);
+    }
+
+    #[test]
+    fn worker_deps_can_be_constructed_from_environment_map() {
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "GOFORBUDDY_UPDATE_API".to_string(),
+            "http://127.0.0.1:18080/releases/latest".to_string(),
+        );
+        let _deps = WorkerDeps::from_env(&env_map);
     }
 }

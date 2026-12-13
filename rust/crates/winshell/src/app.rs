@@ -3,6 +3,11 @@
 //! Shared application state snapshot, UI/worker message contracts, and
 //! formatting helpers shared between the tray UI, config dialog, and tests.
 
+use std::{
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+    time::{Duration, Instant},
+};
+
 use chrono::{DateTime, Local, Utc};
 use goforbuddy_core::usage::UsageSnapshot;
 
@@ -163,6 +168,184 @@ pub enum WorkerEvent {
     ShutdownComplete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModalDialog {
+    pub title: String,
+    pub message: String,
+    pub kind: ModalKind,
+}
+
+/// Non-blocking worker events that can be applied directly to `HostState`
+/// while draining the event queue.
+#[derive(Debug)]
+pub enum HostUiUpdate {
+    Snapshot(Box<AppSnapshot>),
+    ApiKeyLoaded(Result<String, String>),
+    DialogStatus {
+        ok: bool,
+        message: String,
+        busy: bool,
+    },
+}
+
+/// Control-flow outcome returned after draining worker events while holding
+/// `&mut HostState`. Blocking modal dialogs and `WM_CLOSE` posts must happen
+/// only after `&mut HostState` has been dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// Queue drained (or draining was deferred while a modal or shutdown is active).
+    Idle,
+    /// A modal dialog must be presented after releasing `&mut HostState`.
+    ShowModal(ModalDialog),
+    /// The worker signaled shutdown; post `WM_CLOSE` after releasing `&mut HostState`
+    /// rather than destroying the host window synchronously inside the drain loop.
+    PostClose,
+}
+
+/// Platform-independent state machine guarding Win32 tray re-entrancy across
+/// nested modal loops (`MessageBoxW` / `TrackPopupMenuEx`) and worker-driven shutdown.
+#[derive(Debug, Default)]
+pub struct HostLoopState {
+    modal_open: bool,
+    close_pending: bool,
+    shutting_down: bool,
+    worker_shutdown_complete: bool,
+}
+
+impl HostLoopState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when tray icon clicks or activation requests may be handled.
+    pub fn can_handle_tray_input(&self) -> bool {
+        !self.modal_open && !self.close_pending && !self.shutting_down
+    }
+
+    /// Marks the start of a modal Win32 interaction (such as `TrackPopupMenuEx`)
+    /// before releasing `&mut HostState`. Returns `false` if another modal or
+    /// shutdown is already active.
+    pub fn begin_modal(&mut self) -> bool {
+        if !self.can_handle_tray_input() {
+            return false;
+        }
+        self.modal_open = true;
+        true
+    }
+
+    /// Clears `modal_open` after a modal Win32 call returns.
+    /// Returns `true` when the caller should re-post `WM_APP_WORKER_EVENT` to
+    /// drain events queued before or during the modal loop.
+    pub fn finish_modal(&mut self) -> bool {
+        self.modal_open = false;
+        !self.close_pending && !self.shutting_down
+    }
+
+    /// Transitions into shutdown (from `WM_CLOSE` or `MenuCommand::Quit`).
+    /// Returns `None` if shutdown was already started; otherwise returns
+    /// `Some(worker_already_done)` so the caller can skip waiting for
+    /// `WorkerEvent::ShutdownComplete` when it was already received.
+    pub fn begin_quit(&mut self) -> Option<bool> {
+        if self.shutting_down {
+            return None;
+        }
+        self.shutting_down = true;
+        self.close_pending = true;
+        Some(self.worker_shutdown_complete)
+    }
+
+    /// Drains queued `WorkerEvent`s from `event_rx`, forwarding non-blocking
+    /// updates to `on_update` and returning immediately on the first modal dialog
+    /// or worker shutdown event so `&mut HostState` can be released safely.
+    pub fn drain_worker_events<F>(
+        &mut self,
+        event_rx: &Receiver<WorkerEvent>,
+        mut on_update: F,
+    ) -> DrainOutcome
+    where
+        F: FnMut(HostUiUpdate),
+    {
+        if self.modal_open || self.close_pending || self.shutting_down {
+            return DrainOutcome::Idle;
+        }
+
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                WorkerEvent::Snapshot(snap) => on_update(HostUiUpdate::Snapshot(snap)),
+                WorkerEvent::ApiKeyLoaded(res) => on_update(HostUiUpdate::ApiKeyLoaded(res)),
+                WorkerEvent::DialogStatus { ok, message, busy } => {
+                    on_update(HostUiUpdate::DialogStatus { ok, message, busy });
+                }
+                WorkerEvent::WorkBuddyMissingAlert => {
+                    self.modal_open = true;
+                    return DrainOutcome::ShowModal(ModalDialog {
+                        title: "未检测到 WorkBuddy".to_string(),
+                        message: "请先安装 WorkBuddy，再启动代理。".to_string(),
+                        kind: ModalKind::Warning,
+                    });
+                }
+                WorkerEvent::Notice {
+                    title,
+                    message,
+                    is_error,
+                } => {
+                    self.modal_open = true;
+                    let kind = if is_error {
+                        ModalKind::Error
+                    } else {
+                        ModalKind::Info
+                    };
+                    return DrainOutcome::ShowModal(ModalDialog {
+                        title,
+                        message,
+                        kind,
+                    });
+                }
+                WorkerEvent::ShutdownComplete => {
+                    self.worker_shutdown_complete = true;
+                    self.close_pending = true;
+                    return DrainOutcome::PostClose;
+                }
+            }
+        }
+
+        DrainOutcome::Idle
+    }
+}
+
+/// Drains worker events up to `timeout` waiting for `ShutdownComplete` or channel
+/// disconnect. Returns `true` when the worker shut down cleanly before the deadline.
+pub fn wait_for_worker_shutdown(event_rx: &Receiver<WorkerEvent>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match event_rx.try_recv() {
+            Ok(WorkerEvent::ShutdownComplete) => return true,
+            Ok(_) => continue,
+            Err(TryRecvError::Disconnected) => return true,
+            Err(TryRecvError::Empty) => {}
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        match event_rx.recv_timeout(slice) {
+            Ok(WorkerEvent::ShutdownComplete) => return true,
+            Ok(_) => continue,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
 pub fn format_time(time: Option<DateTime<Utc>>) -> String {
     match time {
         Some(ts) => ts.with_timezone(&Local).format("%H:%M:%S").to_string(),
@@ -238,5 +421,197 @@ mod tests {
             .status_menu_text()
             .contains("代理：运行中 · 127.0.0.1:8787"));
         assert!(snap.tooltip_text().encode_utf16().count() <= MAX_NOTIFY_TIP_UTF16);
+    }
+
+    #[test]
+    fn modal_event_pauses_draining_blocks_tray_and_resumes_queued_events_after_close() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerEvent::Snapshot(Box::new(AppSnapshot::initial(
+            8787, true, false,
+        ))))
+        .unwrap();
+        tx.send(WorkerEvent::Notice {
+            title: "模型探测".to_string(),
+            message: "完成".to_string(),
+            is_error: false,
+        })
+        .unwrap();
+        tx.send(WorkerEvent::DialogStatus {
+            ok: true,
+            message: "已更新".to_string(),
+            busy: false,
+        })
+        .unwrap();
+        tx.send(WorkerEvent::WorkBuddyMissingAlert).unwrap();
+
+        let mut loop_state = HostLoopState::new();
+        assert!(loop_state.can_handle_tray_input());
+
+        let mut applied = Vec::new();
+        let outcome = loop_state.drain_worker_events(&rx, |update| match update {
+            HostUiUpdate::Snapshot(_) => applied.push("snapshot"),
+            HostUiUpdate::ApiKeyLoaded(_) => applied.push("api_key"),
+            HostUiUpdate::DialogStatus { .. } => applied.push("dialog_status"),
+        });
+
+        assert_eq!(applied, vec!["snapshot"]);
+        assert_eq!(
+            outcome,
+            DrainOutcome::ShowModal(ModalDialog {
+                title: "模型探测".to_string(),
+                message: "完成".to_string(),
+                kind: ModalKind::Info,
+            })
+        );
+        // While the modal is open, tray clicks and re-entrant worker drains are gated.
+        assert!(!loop_state.can_handle_tray_input());
+        assert!(!loop_state.begin_modal());
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| applied.push("unexpected")),
+            DrainOutcome::Idle
+        );
+        assert_eq!(applied, vec!["snapshot"]);
+
+        // An event arriving while the modal is open stays buffered in FIFO order.
+        tx.send(WorkerEvent::ApiKeyLoaded(Ok("sk-test".to_string())))
+            .unwrap();
+
+        // After the modal closes, host requests re-draining and processes queued events.
+        assert!(loop_state.finish_modal());
+        assert!(loop_state.can_handle_tray_input());
+
+        let outcome = loop_state.drain_worker_events(&rx, |update| match update {
+            HostUiUpdate::Snapshot(_) => applied.push("snapshot"),
+            HostUiUpdate::ApiKeyLoaded(_) => applied.push("api_key"),
+            HostUiUpdate::DialogStatus { .. } => applied.push("dialog_status"),
+        });
+        assert_eq!(applied, vec!["snapshot", "dialog_status"]);
+        assert_eq!(
+            outcome,
+            DrainOutcome::ShowModal(ModalDialog {
+                title: "未检测到 WorkBuddy".to_string(),
+                message: "请先安装 WorkBuddy，再启动代理。".to_string(),
+                kind: ModalKind::Warning,
+            })
+        );
+
+        assert!(loop_state.finish_modal());
+        let outcome = loop_state.drain_worker_events(&rx, |update| match update {
+            HostUiUpdate::Snapshot(_) => applied.push("snapshot"),
+            HostUiUpdate::ApiKeyLoaded(_) => applied.push("api_key"),
+            HostUiUpdate::DialogStatus { .. } => applied.push("dialog_status"),
+        });
+        assert_eq!(outcome, DrainOutcome::Idle);
+        assert_eq!(applied, vec!["snapshot", "dialog_status", "api_key"]);
+    }
+
+    #[test]
+    fn context_menu_modal_gates_reentrancy_and_defers_error_notice() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut loop_state = HostLoopState::new();
+
+        assert!(loop_state.begin_modal());
+        assert!(!loop_state.can_handle_tray_input());
+        assert!(!loop_state.begin_modal());
+
+        tx.send(WorkerEvent::Notice {
+            title: "还原失败".to_string(),
+            message: "权限不足".to_string(),
+            is_error: true,
+        })
+        .unwrap();
+
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| {}),
+            DrainOutcome::Idle
+        );
+
+        assert!(loop_state.finish_modal());
+        assert!(loop_state.can_handle_tray_input());
+
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| {}),
+            DrainOutcome::ShowModal(ModalDialog {
+                title: "还原失败".to_string(),
+                message: "权限不足".to_string(),
+                kind: ModalKind::Error,
+            })
+        );
+    }
+
+    #[test]
+    fn worker_shutdown_stops_draining_immediately_and_blocks_trailing_events() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerEvent::Snapshot(Box::new(AppSnapshot::initial(
+            8787, true, false,
+        ))))
+        .unwrap();
+        tx.send(WorkerEvent::ShutdownComplete).unwrap();
+        tx.send(WorkerEvent::Notice {
+            title: "不应弹出".to_string(),
+            message: "退出后的事件必须被忽略".to_string(),
+            is_error: true,
+        })
+        .unwrap();
+
+        let mut loop_state = HostLoopState::new();
+        let mut applied = 0usize;
+        let outcome = loop_state.drain_worker_events(&rx, |_| applied += 1);
+
+        assert_eq!(applied, 1);
+        assert_eq!(outcome, DrainOutcome::PostClose);
+        assert!(!loop_state.can_handle_tray_input());
+        assert!(!loop_state.begin_modal());
+
+        // Subsequent drain calls while WM_CLOSE is pending do not surface trailing modals.
+        assert_eq!(
+            loop_state.drain_worker_events(&rx, |_| applied += 1),
+            DrainOutcome::Idle
+        );
+        assert_eq!(applied, 1);
+
+        // WM_CLOSE sees that the worker already completed shutdown, and duplicate calls are no-ops.
+        assert_eq!(loop_state.begin_quit(), Some(true));
+        assert_eq!(loop_state.begin_quit(), None);
+        assert!(!loop_state.finish_modal());
+    }
+
+    #[test]
+    fn user_initiated_quit_requires_worker_wait_and_is_idempotent() {
+        let mut loop_state = HostLoopState::new();
+        assert_eq!(loop_state.begin_quit(), Some(false));
+        assert_eq!(loop_state.begin_quit(), None);
+        assert!(!loop_state.can_handle_tray_input());
+        assert!(!loop_state.finish_modal());
+    }
+
+    #[test]
+    fn wait_for_worker_shutdown_handles_complete_disconnect_and_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerEvent::Snapshot(Box::new(AppSnapshot::initial(
+            8787, true, false,
+        ))))
+        .unwrap();
+        tx.send(WorkerEvent::Notice {
+            title: "忽略".to_string(),
+            message: "退出中".to_string(),
+            is_error: false,
+        })
+        .unwrap();
+        tx.send(WorkerEvent::ShutdownComplete).unwrap();
+        assert!(wait_for_worker_shutdown(&rx, Duration::from_millis(20)));
+
+        let (tx_drop, rx_drop) = std::sync::mpsc::channel();
+        drop(tx_drop);
+        assert!(wait_for_worker_shutdown(
+            &rx_drop,
+            Duration::from_millis(20)
+        ));
+
+        let (_tx_hang, rx_hang) = std::sync::mpsc::channel();
+        assert!(!wait_for_worker_shutdown(
+            &rx_hang,
+            Duration::from_millis(20)
+        ));
     }
 }

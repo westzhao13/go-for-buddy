@@ -48,7 +48,7 @@ mod gui {
         ffi::c_void,
         rc::Rc,
         sync::{mpsc as std_mpsc, Arc},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use windows::{
@@ -71,7 +71,10 @@ mod gui {
     };
 
     use crate::{
-        app::{AppSnapshot, UiCmd, WorkerEvent},
+        app::{
+            wait_for_worker_shutdown, AppSnapshot, DrainOutcome, HostLoopState, HostUiUpdate,
+            ModalDialog, ModalKind, UiCmd, WorkerEvent,
+        },
         dialog,
         log_sink::LogSink,
         platform::{self, SingleInstanceGuard, HOST_WINDOW_CLASS},
@@ -92,7 +95,7 @@ mod gui {
         dialog_hwnd: Rc<RefCell<Option<HWND>>>,
         event_rx: std_mpsc::Receiver<WorkerEvent>,
         worker: WorkerHandle,
-        shutting_down: bool,
+        loop_state: HostLoopState,
     }
 
     impl HostState {
@@ -118,52 +121,40 @@ mod gui {
             }
         }
 
-        fn handle_worker_events(&mut self) {
-            while let Ok(event) = self.event_rx.try_recv() {
-                match event {
-                    WorkerEvent::Snapshot(snap) => {
-                        self.snapshot = *snap;
-                        self.tray.update(self.hwnd, &self.snapshot);
-                    }
-                    WorkerEvent::ApiKeyLoaded(res) => {
-                        let hwnd = *self.dialog_hwnd.borrow();
-                        match res {
-                            Ok(key) => dialog::update_api_key(hwnd, Ok(&key)),
-                            Err(err) => dialog::update_api_key(hwnd, Err(&err)),
-                        }
-                    }
-                    WorkerEvent::DialogStatus { ok, message, busy } => {
-                        let hwnd = *self.dialog_hwnd.borrow();
-                        dialog::update_status(hwnd, ok, &message, busy);
-                    }
-                    WorkerEvent::WorkBuddyMissingAlert => {
-                        show_message_box(
-                            self.hwnd,
-                            "未检测到 WorkBuddy",
-                            "请先安装 WorkBuddy，再启动代理。",
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                    WorkerEvent::Notice {
-                        title,
-                        message,
-                        is_error,
-                    } => {
-                        let flags = if is_error {
-                            MB_OK | MB_ICONERROR
-                        } else {
-                            MB_OK | MB_ICONINFORMATION
-                        };
-                        show_message_box(self.hwnd, &title, &message, flags);
-                    }
-                    WorkerEvent::ShutdownComplete => {
-                        self.finish_quit(true);
-                    }
-                }
-            }
+        fn close_config_dialog(&self) {
+            // Release the `RefCell` borrow before `DestroyWindow` triggers `on_closed`.
+            let mut existing = self.dialog_hwnd.borrow_mut().take();
+            dialog::close_if_open(&mut existing);
         }
 
-        fn handle_menu_command(&mut self, cmd: MenuCommand) {
+        fn handle_worker_events(&mut self) -> DrainOutcome {
+            let hwnd = self.hwnd;
+            let snapshot = &mut self.snapshot;
+            let tray = &mut self.tray;
+            let dialog_hwnd = &self.dialog_hwnd;
+            self.loop_state
+                .drain_worker_events(&self.event_rx, |update| match update {
+                    HostUiUpdate::Snapshot(snap) => {
+                        *snapshot = *snap;
+                        tray.update(hwnd, snapshot);
+                    }
+                    HostUiUpdate::ApiKeyLoaded(res) => {
+                        let dlg = *dialog_hwnd.borrow();
+                        match res {
+                            Ok(key) => dialog::update_api_key(dlg, Ok(&key)),
+                            Err(err) => dialog::update_api_key(dlg, Err(&err)),
+                        }
+                    }
+                    HostUiUpdate::DialogStatus { ok, message, busy } => {
+                        let dlg = *dialog_hwnd.borrow();
+                        dialog::update_status(dlg, ok, &message, busy);
+                    }
+                })
+        }
+
+        /// Dispatches a tray menu command. Returns `true` when the caller should
+        /// initiate shutdown after releasing `&mut HostState`.
+        fn handle_menu_command(&mut self, cmd: MenuCommand) -> bool {
             match cmd {
                 MenuCommand::StartProxy => self.worker.send(UiCmd::StartProxy),
                 MenuCommand::StopProxy => self.worker.send(UiCmd::StopProxy),
@@ -176,47 +167,31 @@ mod gui {
                 MenuCommand::ToggleStartup => self.worker.send(UiCmd::ToggleStartup),
                 MenuCommand::OpenModelsFile => self.worker.send(UiCmd::OpenModelsFile),
                 MenuCommand::OpenLogDir => self.worker.send(UiCmd::OpenLogDir),
-                MenuCommand::Quit => self.begin_quit(),
+                MenuCommand::Quit => return true,
             }
+            false
         }
 
-        fn begin_quit(&mut self) {
-            if self.shutting_down {
-                return;
-            }
-            self.shutting_down = true;
-            dialog::close_if_open(&mut self.dialog_hwnd.borrow_mut());
-            self.worker.send(UiCmd::Shutdown);
+        /// Stops the config dialog, worker, and tray icon without calling
+        /// `DestroyWindow` while `&mut HostState` is borrowed. Returns `true`
+        /// when the caller should destroy the host window after releasing the borrow.
+        fn prepare_quit(&mut self) -> bool {
+            let Some(worker_already_done) = self.loop_state.begin_quit() else {
+                return false;
+            };
+            self.close_config_dialog();
 
-            // Wait at most 2 seconds for proxy abort + worker exit, then exit promptly.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut clean = false;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let slice = remaining.min(Duration::from_millis(50));
-                match self.event_rx.recv_timeout(slice) {
-                    Ok(WorkerEvent::ShutdownComplete) => {
-                        clean = true;
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                        clean = true;
-                        break;
-                    }
-                }
-            }
-            self.finish_quit(clean);
-        }
+            let clean = if worker_already_done {
+                true
+            } else {
+                self.worker.send(UiCmd::Shutdown);
+                // Wait at most 2 seconds for proxy abort + worker exit, then exit promptly.
+                wait_for_worker_shutdown(&self.event_rx, Duration::from_secs(2))
+            };
 
-        fn finish_quit(&mut self, clean_shutdown: bool) {
-            dialog::close_if_open(&mut self.dialog_hwnd.borrow_mut());
             self.tray.remove(self.hwnd);
-            self.worker.finish(clean_shutdown);
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
+            self.worker.finish(clean);
+            true
         }
     }
 
@@ -306,7 +281,8 @@ mod gui {
         let mut tray = TrayController::new(hinstance);
         tray.add(hwnd, &snapshot);
 
-        let worker = WorkerHandle::spawn(paths, port, log_handle, event_tx, wake_ui);
+        let worker =
+            WorkerHandle::spawn(paths, port, env_map.clone(), log_handle, event_tx, wake_ui);
 
         let taskbar_name = platform::wide_null("TaskbarCreated");
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_name.as_ptr())) };
@@ -323,7 +299,7 @@ mod gui {
             dialog_hwnd: Rc::clone(&dialog_hwnd),
             event_rx,
             worker,
-            shutting_down: false,
+            loop_state: HostLoopState::new(),
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host_state) as isize);
@@ -361,6 +337,26 @@ mod gui {
         }
     }
 
+    fn perform_quit(hwnd: HWND) {
+        let should_destroy = host_state_mut(hwnd).is_some_and(HostState::prepare_quit);
+        // `&mut HostState` borrow is released before `DestroyWindow` synchronously
+        // dispatches `WM_DESTROY` and `WM_NCDESTROY` (which frees `HostState`).
+        if should_destroy {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    fn show_modal_dialog(owner: HWND, modal: &ModalDialog) {
+        let flags = match modal.kind {
+            ModalKind::Info => MB_OK | MB_ICONINFORMATION,
+            ModalKind::Warning => MB_OK | MB_ICONWARNING,
+            ModalKind::Error => MB_OK | MB_ICONERROR,
+        };
+        show_message_box(owner, &modal.title, &modal.message, flags);
+    }
+
     fn show_message_box(
         owner: HWND,
         title: &str,
@@ -386,7 +382,9 @@ mod gui {
                 return LRESULT(0);
             }
             if state.activate_msg != 0 && msg == state.activate_msg {
-                state.open_config_dialog();
+                if state.loop_state.can_handle_tray_input() {
+                    state.open_config_dialog();
+                }
                 return LRESULT(0);
             }
         }
@@ -394,8 +392,24 @@ mod gui {
         match msg {
             WM_NCCREATE => DefWindowProcW(hwnd, msg, wparam, lparam),
             WM_APP_WORKER_EVENT => {
-                if let Some(state) = host_state_mut(hwnd) {
-                    state.handle_worker_events();
+                let outcome = host_state_mut(hwnd)
+                    .map_or(DrainOutcome::Idle, HostState::handle_worker_events);
+                // `&mut HostState` borrow is fully released before any blocking
+                // modal call or posting `WM_CLOSE`.
+                match outcome {
+                    DrainOutcome::Idle => {}
+                    DrainOutcome::ShowModal(modal) => {
+                        show_modal_dialog(hwnd, &modal);
+                        let should_redrain = host_state_mut(hwnd)
+                            .is_some_and(|state| state.loop_state.finish_modal());
+                        if should_redrain {
+                            let _ =
+                                PostMessageW(Some(hwnd), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    DrainOutcome::PostClose => {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
                 LRESULT(0)
             }
@@ -408,25 +422,49 @@ mod gui {
                 let x = (wparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-                if let Some(state) = host_state_mut(hwnd) {
-                    if event == WM_CONTEXTMENU {
+                if event == WM_CONTEXTMENU {
+                    let snapshot = host_state_mut(hwnd).and_then(|state| {
+                        if !state.loop_state.begin_modal() {
+                            return None;
+                        }
                         // Align with macOS `menuWillOpen`: 30s-throttled usage refresh.
                         state.worker.send(UiCmd::RefreshUsage { force: false });
                         state.worker.send(UiCmd::RefreshStatus);
-                        let snapshot = state.snapshot.clone();
-                        if let Some(cmd) = state.tray.show_context_menu(hwnd, x, y, &snapshot) {
-                            state.handle_menu_command(cmd);
+                        Some(state.snapshot.clone())
+                    });
+
+                    if let Some(snapshot) = snapshot {
+                        // `&mut HostState` borrow is released across `TrackPopupMenuEx`.
+                        let selected = TrayController::show_context_menu(hwnd, x, y, &snapshot);
+                        let (should_quit, should_redrain) =
+                            if let Some(state) = host_state_mut(hwnd) {
+                                let redrain = state.loop_state.finish_modal();
+                                if selected.is_some_and(|cmd| state.handle_menu_command(cmd)) {
+                                    (true, false)
+                                } else {
+                                    (false, redrain)
+                                }
+                            } else {
+                                (false, false)
+                            };
+                        if should_quit {
+                            perform_quit(hwnd);
+                        } else if should_redrain {
+                            let _ =
+                                PostMessageW(Some(hwnd), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0));
                         }
-                    } else if event == NIN_SELECT || event == NIN_KEYSELECT_MSG {
-                        state.open_config_dialog();
+                    }
+                } else if event == NIN_SELECT || event == NIN_KEYSELECT_MSG {
+                    if let Some(state) = host_state_mut(hwnd) {
+                        if state.loop_state.can_handle_tray_input() {
+                            state.open_config_dialog();
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
-                if let Some(state) = host_state_mut(hwnd) {
-                    state.begin_quit();
-                }
+                perform_quit(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
