@@ -280,6 +280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var manualWriteItem: NSMenuItem!
     private var restoreItem: NSMenuItem!
     private var autoWriteItem: NSMenuItem!
+    private var updateItem: NSMenuItem!
+    private var updateState: UpdateMenuState = .idle
+    private var updatePlan: UpdatePlan?
+    private var updateInFlight = false
+    private var promptingUpdate = false
+    private var updateTimer: Timer?
+    private var lastHealthOK: Bool?
     private var busy = false
     private var timer: Timer?
     private let proxy = ProxyManager()
@@ -345,6 +352,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         usageTimer.tolerance = 30
         RunLoop.main.add(usageTimer, forMode: .common)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.checkForUpdates(manual: false)
+        }
+        let updateTimer = Timer(timeInterval: 12 * 3600, repeats: true) { [weak self] _ in
+            self?.checkForUpdates(manual: false)
+        }
+        updateTimer.tolerance = 300
+        RunLoop.main.add(updateTimer, forMode: .common)
+        self.updateTimer = updateTimer
     }
 
     private func buildMenu() {
@@ -359,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installMenu() {
         guard let statusItem = statusItem else { return }
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
 
         usageItem = disabledItem("用量")
@@ -371,24 +389,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         startItem = NSMenuItem(title: "启动代理", action: #selector(startProxy), keyEquivalent: "s")
         startItem.target = self
+        startItem.isEnabled = !(lastHealthOK ?? false)
         menu.addItem(startItem)
 
         stopItem = NSMenuItem(title: "停止代理", action: #selector(stopProxy), keyEquivalent: "")
         stopItem.target = self
+        stopItem.isEnabled = lastHealthOK ?? false
         menu.addItem(stopItem)
 
         probeItem = NSMenuItem(title: "拉取并测试模型", action: #selector(runProbe), keyEquivalent: "t")
         probeItem.target = self
+        probeItem.isEnabled = !busy
         menu.addItem(probeItem)
 
         let configItem = NSMenuItem(title: "配置管理", action: nil, keyEquivalent: "")
         let configMenu = NSMenu()
+        configMenu.autoenablesItems = false
         manualWriteItem = NSMenuItem(
             title: "手动写入 WorkBuddy 配置…",
             action: #selector(writeWorkBuddy),
             keyEquivalent: ""
         )
         manualWriteItem.target = self
+        manualWriteItem.isEnabled = !busy
         configMenu.addItem(manualWriteItem)
 
         restoreItem = NSMenuItem(
@@ -469,6 +492,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(logs)
 
         menu.addItem(.separator())
+        updateItem = NSMenuItem(
+            title: updateState.title,
+            action: #selector(checkOrInstallUpdate),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        updateItem.isEnabled = updateState.isEnabled
+        menu.addItem(updateItem)
         let about = NSMenuItem(title: "Go for Buddy \(Const.version)", action: nil, keyEquivalent: "")
         about.isEnabled = false
         menu.addItem(about)
@@ -663,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ? "代理：未运行（\(health.detail)）· \(stamp)"
                     : "代理：未启动（未安装 WorkBuddy）· \(stamp)"
         }
+        lastHealthOK = health.ok
         startItem.isEnabled = !health.ok
         stopItem.isEnabled = health.ok
     }
@@ -853,6 +885,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func runModelWorkflow(write: Bool, automatic: Bool = false) {
         guard !busy else { return }
+        if updateInFlight {
+            if !automatic {
+                showHUDMessage("正在执行更新，请稍后再试", ok: false)
+            }
+            return
+        }
         setBusy(true)
         if automatic {
             statusLine.title = "自动写入模型配置…"
@@ -895,6 +933,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func removeWorkBuddyEntries() {
         guard !busy else { return }
+        if updateInFlight {
+            showHUDMessage("正在执行更新，请稍后再试", ok: false)
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -1002,6 +1044,206 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openLogs() {
         Log.ensureDir()
         NSWorkspace.shared.open(URL(fileURLWithPath: Const.logDir))
+    }
+
+    private func applyUpdateState(_ state: UpdateMenuState) {
+        updateState = state
+        updateItem?.title = state.title
+        updateItem?.isEnabled = state.isEnabled
+    }
+
+    @objc private func checkOrInstallUpdate() {
+        guard !updateInFlight, !promptingUpdate else { return }
+        if let plan = updatePlan {
+            confirmAndInstall(plan)
+            return
+        }
+        checkForUpdates(manual: true)
+    }
+
+    private func checkForUpdates(manual: Bool) {
+        guard !updateInFlight, !promptingUpdate else { return }
+        guard let current = AppVersion(Const.version) else {
+            Log.write("检查更新失败：当前版本号无效（\(Const.version)）")
+            if manual {
+                showHUDMessage("✕ 检查更新失败：当前版本号无效", ok: false)
+            }
+            return
+        }
+
+        updateInFlight = true
+        applyUpdateState(.checking)
+
+        UpdateCheck.fetchLatest { [weak self] result in
+            let evaluated = result.flatMap { release in
+                UpdateCheck.evaluate(
+                    current: current,
+                    release: release,
+                    arch: UpdateCheck.currentArch
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.updateInFlight = false
+                switch evaluated {
+                case .success(.available(let plan)):
+                    self.updatePlan = plan
+                    let version = plan.release.version.description
+                    self.applyUpdateState(.available(version))
+                    Log.write("检查更新：发现新版本 v\(version)")
+                    if manual {
+                        self.confirmAndInstall(plan)
+                    }
+                case .success(.upToDate):
+                    self.updatePlan = nil
+                    self.applyUpdateState(.idle)
+                    if manual {
+                        self.showHUDMessage("✓ 已是最新版本（v\(current.description)）", ok: true)
+                    }
+                case .failure(let error):
+                    self.updatePlan = nil
+                    self.applyUpdateState(.idle)
+                    Log.write("检查更新失败：\(error)")
+                    if manual {
+                        self.showHUDMessage("✕ 检查更新失败：\(error)", ok: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func confirmAndInstall(_ plan: UpdatePlan) {
+        if busy {
+            showHUDMessage("正在执行模型操作，请稍后再试", ok: false)
+            return
+        }
+        guard !updateInFlight, !promptingUpdate else { return }
+        promptingUpdate = true
+        defer { promptingUpdate = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+
+        switch Updater.checkInstallLocation(bundlePath: Bundle.main.bundlePath) {
+        case .blocked(let reason):
+            let alert = NSAlert()
+            alert.messageText = "无法自动升级"
+            alert.informativeText = reason
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "打开下载页面")
+            alert.addButton(withTitle: "好")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(UpdateCheck.safeReleasePageURL(from: plan.release.htmlURL))
+            }
+            Log.write("自动升级被位置检查拦截：\(reason)")
+            return
+        case .ok:
+            break
+        }
+
+        let version = plan.release.version.description
+        let prompt = UpdateCheck.promptText(version: version, notes: plan.release.notes)
+        let alert = NSAlert()
+        alert.messageText = prompt.title
+        alert.informativeText = prompt.body
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "立即升级")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        if busy {
+            showHUDMessage("正在执行模型操作，请稍后再试", ok: false)
+            return
+        }
+        installUpdate(plan)
+    }
+
+    private func installUpdate(_ plan: UpdatePlan) {
+        guard !updateInFlight else { return }
+        let version = plan.release.version.description
+        updateInFlight = true
+        applyUpdateState(.downloading(nil))
+
+        let currentBundleURL = Bundle.main.bundleURL
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GoForBuddy-update-\(UUID().uuidString)")
+
+        let fail: (Error) -> Void = { [weak self] error in
+            try? FileManager.default.removeItem(at: tmpDir)
+            let rawMessage = (error as? UpdateError)?.description ?? error.localizedDescription
+            let message = SensitiveData.redact(rawMessage)
+            Log.write("升级失败：\(message)")
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.updateInFlight = false
+                self.applyUpdateState(.available(version))
+                self.showHUDMessage("✕ 升级失败：\(message)", ok: false)
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            } catch {
+                fail(UpdateError.io(error.localizedDescription))
+                return
+            }
+
+            UpdateCheck.download(
+                plan,
+                into: tmpDir,
+                progress: { [weak self] percent in
+                    DispatchQueue.main.async {
+                        self?.applyUpdateState(.downloading(percent))
+                    }
+                },
+                completion: { [weak self] result in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        guard let self = self else {
+                            try? FileManager.default.removeItem(at: tmpDir)
+                            return
+                        }
+                        switch result {
+                        case .failure(let error):
+                            fail(error)
+                        case .success(let dmgURL):
+                            DispatchQueue.main.async {
+                                self.applyUpdateState(.installing)
+                            }
+                            do {
+                                let stagedApp = try Updater.stageApp(fromDMG: dmgURL, into: tmpDir)
+                                try Updater.verifySignature(
+                                    dmg: dmgURL,
+                                    newApp: stagedApp,
+                                    currentApp: currentBundleURL,
+                                    expectedVersion: plan.release.version
+                                )
+                                let isBusy = DispatchQueue.main.sync { self.busy }
+                                if isBusy {
+                                    throw UpdateError.install("正在执行模型操作，请稍后再试")
+                                }
+                                let script = Updater.helperScript(
+                                    pid: getpid(),
+                                    staged: stagedApp,
+                                    target: currentBundleURL,
+                                    cleanupDir: tmpDir,
+                                    logPath: Updater.updaterLog
+                                )
+                                try Updater.launchHelper(script: script, in: tmpDir)
+                                let stopMsg = self.stopServer()
+                                Log.write("升级前停止代理：\(stopMsg)")
+                                DispatchQueue.main.async {
+                                    Log.write("开始升级到 v\(version)，应用将退出并自动重启")
+                                    NSApp.terminate(nil)
+                                }
+                            } catch {
+                                fail(error)
+                            }
+                        }
+                    }
+                }
+            )
+        }
     }
 
     @objc private func quit() {

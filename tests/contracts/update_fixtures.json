@@ -1,0 +1,93 @@
+{
+  "versionCompare": [
+    {
+      "a": "v0.4.2",
+      "b": "0.4.10",
+      "order": -1
+    },
+    {
+      "a": "1.0.0",
+      "b": "v1.0.0",
+      "order": 0
+    },
+    {
+      "a": "0.10.0",
+      "b": "0.9.9",
+      "order": 1
+    }
+  ],
+  "invalidVersions": [
+    "",
+    "0.4",
+    "v0.4.2-beta.1",
+    "abc",
+    "1.2.3.4"
+  ],
+  "release": {
+    "tag_name": "v0.5.0",
+    "draft": false,
+    "prerelease": false,
+    "body": "## 更新内容\n- 支持应用内检查更新与一键升级\n- 升级过程保留本地配置、API Key 与缓存",
+    "html_url": "https://github.com/westzhao13/go-for-buddy/releases/tag/v0.5.0",
+    "assets": [
+      {
+        "name": "GoForBuddy-0.5.0-arm64.dmg",
+        "browser_download_url": "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-arm64.dmg",
+        "size": 1234
+      },
+      {
+        "name": "GoForBuddy-0.5.0-windows-x64-portable.zip",
+        "browser_download_url": "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/GoForBuddy-0.5.0-windows-x64-portable.zip",
+        "size": 2345
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "browser_download_url": "https://github.com/westzhao13/go-for-buddy/releases/download/v0.5.0/SHA256SUMS.txt",
+        "size": 300
+      }
+    ]
+  },
+  "expectedAssets": {
+    "macos-arm64": "GoForBuddy-0.5.0-arm64.dmg",
+    "macos-x86_64": "GoForBuddy-0.5.0-x86_64.dmg",
+    "windows-x64": "GoForBuddy-0.5.0-windows-x64-portable.zip"
+  },
+  "checksums": {
+    "text": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  GoForBuddy-0.5.0-arm64.dmg\n\n0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef *GoForBuddy-0.5.0-windows-x64-portable.zip\n",
+    "expected": {
+      "GoForBuddy-0.5.0-arm64.dmg": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      "GoForBuddy-0.5.0-windows-x64-portable.zip": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  "urls": {
+    "prodAllowed": [
+      "https://github.com/a",
+      "https://api.github.com/a",
+      "https://objects.githubusercontent.com/a",
+      "https://release-assets.githubusercontent.com/a"
+    ],
+    "prodRejected": [
+      "http://github.com/a",
+      "http://127.0.0.1:9000/a",
+      "http://localhost/a",
+      "https://evil.example.com/a",
+      "https://notgithub.com/a",
+      "https://evilgithubusercontent.com/a",
+      "ftp://github.com/a",
+      "file:///etc/passwd",
+      "not a url"
+    ],
+    "overrideAllowed": [
+      "https://github.com/a",
+      "https://mirror.example.com/a",
+      "http://127.0.0.1:9000/a",
+      "http://localhost/a"
+    ],
+    "overrideRejected": [
+      "http://github.com/a",
+      "http://example.com/a",
+      "ftp://127.0.0.1/a",
+      "file:///etc/passwd"
+    ]
+  }
+}

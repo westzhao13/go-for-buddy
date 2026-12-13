@@ -25,6 +25,7 @@ Go for Buddy 是一个 macOS 菜单栏应用。它在本机启动一个兼容 Op
 - 安全写入：写入前备份、原子替换、读回校验，并保留其他供应商配置。
 - 本地凭据：真实 API Key 只保存在本机凭据文件，不写入 WorkBuddy 配置。
 - 配置可逆：支持手动写入、启动后自动写入，以及移除 Go for Buddy 管理的模型。
+- 一键升级：自动或手动检查 GitHub Releases 新版本，校验 SHA-256 与平台签名后原地替换并重启，保留 API Key、配置和缓存。
 
 ## 界面
 
@@ -110,6 +111,7 @@ WorkBuddy 使用 `http://127.0.0.1:8787/v1/chat/completions`，本地代理使�
 | 供应商 | 切换当前可用供应商 |
 | 打开模型配置… | 打开 `~/.workbuddy/models.json` |
 | 打开日志目录 | 打开 `~/Library/Logs/GoForBuddy/` |
+| 检查更新… | 检查 GitHub Releases 最新正式版；发现新版本时变为「立即升级到 vX.Y.Z…」，确认后下载校验并自动重启 |
 
 ## 隐私与凭据
 
@@ -130,6 +132,7 @@ WorkBuddy 使用 `http://127.0.0.1:8787/v1/chat/completions`，本地代理使�
 | 探活缓存 | `~/Library/Application Support/GoForBuddy/probe-cache.json` |
 | 应用日志 | `~/Library/Logs/GoForBuddy/goforbuddy.log` |
 | 代理日志 | `~/Library/Logs/GoForBuddy/bridge.log` |
+| 更新日志 | `~/Library/Logs/GoForBuddy/updater.log` |
 | WorkBuddy 配置 | `~/.workbuddy/models.json` |
 
 ## 开发
@@ -180,6 +183,7 @@ $B --providers
 $B --models
 $B --probe
 $B --write-workbuddy
+$B --check-update
 $B --serve
 ```
 

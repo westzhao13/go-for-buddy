@@ -62,6 +62,7 @@ pub enum MenuCommand {
     OpenModelsFile = 1010,
     OpenLogDir = 1011,
     Quit = 1012,
+    CheckUpdate = 1013,
 }
 
 impl TryFrom<u32> for MenuCommand {
@@ -81,6 +82,7 @@ impl TryFrom<u32> for MenuCommand {
             1010 => Ok(Self::OpenModelsFile),
             1011 => Ok(Self::OpenLogDir),
             1012 => Ok(Self::Quit),
+            1013 => Ok(Self::CheckUpdate),
             _ => Err(()),
         }
     }
@@ -160,7 +162,6 @@ impl TrayController {
     }
 
     pub fn show_context_menu(
-        &self,
         hwnd: HWND,
         x: i32,
         y: i32,
@@ -307,6 +308,17 @@ impl TrayController {
             );
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_string(
+                menu,
+                MF_STRING
+                    | if snapshot.update_menu_enabled() {
+                        Default::default()
+                    } else {
+                        MF_GRAYED
+                    },
+                MenuCommand::CheckUpdate as usize,
+                &snapshot.update_menu_text(),
+            );
             append_string(
                 menu,
                 MF_STRING | MF_GRAYED,

@@ -1,11 +1,18 @@
 //! Headless CLI subcommands (`--version`, `--status`, `--health`, `--models`,
-//! `--probe`, `--write-workbuddy`, `--serve`).
+//! `--probe`, `--write-workbuddy`, `--check-update`, `--serve`).
 //!
 //! Runs on a `current_thread` tokio runtime without initializing any Win32 GUI.
 
 use std::{collections::BTreeMap, time::Duration};
 
-use goforbuddy_core::{config::ConfigStore, paths::ResolvedPaths, workbuddy::WorkBuddyConfig};
+use goforbuddy_core::{
+    config::ConfigStore,
+    paths::ResolvedPaths,
+    redact::Redactor,
+    update::{CheckOutcome, Platform, UpdateError, Version},
+    update_client::UpdateClient,
+    workbuddy::WorkBuddyConfig,
+};
 use goforbuddy_proxy::server::{bind_and_serve, ProxyConfig};
 use url::Url;
 
@@ -19,6 +26,23 @@ use crate::{
     platform,
 };
 
+const CLI_HELP_FLAGS: &str =
+    "--version | --status | --health | --models | --probe | --write-workbuddy | --check-update | --serve";
+
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime, i32> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            eprintln!("初始化运行时失败：{}", redact_cli_text(&error.to_string()));
+            1
+        })
+}
+
+fn redact_cli_text(text: &str) -> String {
+    Redactor::new(std::iter::empty::<&str>()).redact(text)
+}
+
 pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
     platform::attach_parent_console_if_needed();
 
@@ -27,24 +51,26 @@ pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
         return 0;
     }
 
+    if command == "--check-update" {
+        let runtime = match build_cli_runtime() {
+            Ok(rt) => rt,
+            Err(code) => return code,
+        };
+        return runtime.block_on(cmd_check_update(env_map));
+    }
+
     let paths = match platform::resolve_paths(env_map) {
         Ok(paths) => paths,
         Err(error) => {
-            eprintln!("路径解析失败：{error}");
+            eprintln!("路径解析失败：{}", redact_cli_text(&error.to_string()));
             return 1;
         }
     };
     let port = platform::configured_port(env_map);
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_cli_runtime() {
         Ok(rt) => rt,
-        Err(error) => {
-            eprintln!("初始化运行时失败：{error}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     runtime.block_on(async move {
@@ -57,11 +83,44 @@ pub fn run_cli(command: &str, env_map: &BTreeMap<String, String>) -> i32 {
             "--serve" => cmd_serve(&paths, port).await,
             other => {
                 eprintln!("未知参数：{other}");
-                eprintln!("支持的参数：--version | --status | --health | --models | --probe | --write-workbuddy | --serve");
+                eprintln!("支持的参数：{CLI_HELP_FLAGS}");
                 2
             }
         }
     })
+}
+
+async fn cmd_check_update(env_map: &BTreeMap<String, String>) -> i32 {
+    let current = Version::parse(APP_VERSION).expect("APP_VERSION must be valid semver");
+    let client = UpdateClient::from_env(env_map, current);
+    let (code, message) =
+        format_check_update_outcome(current, client.check(&Platform::WindowsX64).await);
+    if code == 0 {
+        println!("{message}");
+    } else {
+        eprintln!("{}", redact_cli_text(&message));
+    }
+    code
+}
+
+fn format_check_update_outcome(
+    current: Version,
+    result: Result<CheckOutcome, UpdateError>,
+) -> (i32, String) {
+    match result {
+        Ok(CheckOutcome::Available(plan)) => (
+            0,
+            format!(
+                "当前 v{current}，最新 v{}：可升级（{}）",
+                plan.release.version, plan.asset.name
+            ),
+        ),
+        Ok(CheckOutcome::UpToDate { .. }) => (0, format!("已是最新版本（v{current}）")),
+        Err(error) => (
+            1,
+            format!("检查更新失败：{}", redact_cli_text(&error.to_string())),
+        ),
+    }
 }
 
 async fn cmd_health(port: u16) -> i32 {
@@ -217,4 +276,76 @@ async fn cmd_serve(paths: &ResolvedPaths, port: u16) -> i32 {
     };
     log_sink.shutdown();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goforbuddy_core::update::{
+        CheckOutcome, ReleaseAsset, ReleaseInfo, UpdateError, UpdatePlan, Version, RELEASES_API_ENV,
+    };
+
+    #[test]
+    fn format_check_update_matches_cli_contract() {
+        let current = Version::parse("0.4.2").unwrap();
+        let latest = Version::parse("0.5.0").unwrap();
+
+        let plan = UpdatePlan {
+            release: ReleaseInfo {
+                tag: "v0.5.0".to_string(),
+                version: latest,
+                notes: String::new(),
+                html_url: String::new(),
+                assets: Vec::new(),
+            },
+            asset: ReleaseAsset {
+                name: "GoForBuddy-0.5.0-windows-x64-portable.zip".to_string(),
+                download_url: "https://github.com/a.zip".to_string(),
+                size: 123,
+            },
+            checksums: ReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                download_url: "https://github.com/SHA256SUMS.txt".to_string(),
+                size: 64,
+            },
+        };
+
+        assert_eq!(
+            format_check_update_outcome(current, Ok(CheckOutcome::Available(Box::new(plan)))),
+            (
+                0,
+                "当前 v0.4.2，最新 v0.5.0：可升级（GoForBuddy-0.5.0-windows-x64-portable.zip）"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            format_check_update_outcome(current, Ok(CheckOutcome::UpToDate { latest })),
+            (0, "已是最新版本（v0.4.2）".to_string())
+        );
+        assert_eq!(
+            format_check_update_outcome(current, Err(UpdateError::RateLimited)),
+            (1, "检查更新失败：GitHub 接口限流，请稍后再试".to_string())
+        );
+
+        let (code, redacted_msg) = format_check_update_outcome(
+            current,
+            Err(UpdateError::Install(
+                "访问 https://example.com?token=supersecret123456 失败".to_string(),
+            )),
+        );
+        assert_eq!(code, 1);
+        assert!(!redacted_msg.contains("supersecret123456"));
+        assert!(redacted_msg.contains("token=<redacted>"));
+    }
+
+    #[test]
+    fn check_update_flag_is_recognized_and_returns_exit_1_on_insecure_url() {
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            RELEASES_API_ENV.to_string(),
+            "http://example.com/releases/latest".to_string(),
+        );
+        assert_eq!(run_cli("--check-update", &env_map), 1);
+        assert!(CLI_HELP_FLAGS.contains("--check-update"));
+    }
 }
