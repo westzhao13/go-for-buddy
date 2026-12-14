@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "goforbuddy-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "axum",
  "chrono",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "goforbuddy-proxy"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "axum",
  "bytes",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "goforbuddy-winshell"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "chrono",
  "embed-resource",
