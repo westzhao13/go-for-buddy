@@ -56,7 +56,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test macOS signing certificate importer
         run: tests/scripts/import-macos-signing-certificate.test.sh
-      - name: Validate release credentials
+      - name: Check release credentials
+        id: creds
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -74,11 +75,13 @@ jobs:
             fi
           done
           if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}"
-            echo "Configure repository secrets under Settings > Secrets and variables > Actions." >&2
-            exit 1
+            echo "::notice::Missing macOS signing secrets (${missing[*]}); falling back to ad-hoc signed DMG."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Import Developer ID certificate
+        if: steps.creds.outputs.signed == 'true'
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -97,9 +100,13 @@ jobs:
       - name: Run macOS unit tests
         run: scripts/test.sh
       - name: Build, sign, notarize, and verify macOS DMG
+        if: steps.creds.outputs.signed == 'true'
         run: scripts/package-macos.sh --release
+      - name: Build ad-hoc macOS DMG
+        if: steps.creds.outputs.signed != 'true'
+        run: scripts/package-macos.sh
       - name: Remove signing keychain
-        if: always()
+        if: always() && steps.creds.outputs.signed == 'true'
         run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
       - uses: actions/upload-artifact@v4
         with:
